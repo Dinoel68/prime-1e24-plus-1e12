@@ -1,6 +1,6 @@
-<img width="193" height="20" alt="изображение" src="https://github.com/user-attachments/assets/07cfd4a6-d929-4aba-939d-4f48c26f14fa" />
 
 # Exact Calculation of the (10<sup>24</sup> + 10<sup>12</sup>)-th Prime Number
+[![DOI](https://zenodo.org)](https://doi.org)
 
 **Result:**
 
