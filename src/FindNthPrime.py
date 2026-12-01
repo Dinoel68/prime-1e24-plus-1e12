@@ -4,14 +4,17 @@ from datetime import datetime
 import math
 import os
 import re
-import signal
+import sys
 import time
 import WindowPrime6 as wp
 
 GL_NODES = (-0.9061798459386640, -0.5384693101056831, 0.0, 0.5384693101056831, 0.9061798459386640)
 GL_WEIGHTS = (0.2369268850561891, 0.4786286704993665, 0.5688888888888889, 0.4786286704993665, 0.2369268850561891)
 
-# Порог дистанции по X, при котором выгоднее сразу идти точным добором на 11 ядрах без чтения томов
+MR_BASES = (
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41,
+    43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+)
 LOCAL_EXACT_LIMIT_X = 50_000_000
 
 
@@ -33,16 +36,8 @@ def _get_small_primes() -> list[int]:
     return _SMALL_PRIMES_CACHE
 
 
-def _worker_init() -> None:
-    """Дочерние процессы игнорируют SIGINT, чтобы родительский процесс сам корректно завершил пул."""
-    try:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-    except Exception:
-        pass
-
-
 def li_diff(a: int, b: int) -> float:
-    """Точный интеграл Li(b) - Li(a) по 5-точечной квадратуре Гаусса — Лежандра (поддерживает a > b)."""
+    """Точный интеграл Li(b) - Li(a) по 5-точечной квадратуре Гаусса — Лежандра."""
     if a == b:
         return 0.0
     mid = 0.5 * (a + b)
@@ -51,17 +46,14 @@ def li_diff(a: int, b: int) -> float:
 
 
 def estimate_x_from_anchor(x_base: int, pi_base: int, target_n: int) -> int:
-    """
-    Решает Li(X) - Li(x_base) = target_n - pi_base методом Ньютона.
-    Держит x_base как точное целое (без потери младших разрядов float64 на 10^27..10^29).
-    """
+    """Решает Li(X) - Li(x_base) = target_n - pi_base методом Ньютона."""
     delta_n = target_n - pi_base
     if delta_n == 0:
         return x_base
-    x = max(2, x_base + int(round(delta_n * math.log(max(16, x_base)))))
+    x = max(2, int(x_base + delta_n * math.log(max(16, x_base))))
     for _ in range(12):
         err = li_diff(x_base, x) - delta_n
-        step = int(round(err * math.log(max(16, x))))
+        step = int(err * math.log(max(16, x)))
         x -= step
         if abs(step) <= 2:
             break
@@ -70,31 +62,12 @@ def estimate_x_from_anchor(x_base: int, pi_base: int, target_n: int) -> int:
 
 def collect_anchors() -> tuple[list[tuple[int, int]], dict[int, int]]:
     """
-    Собирает актуальные монотонные пары (pi(X), X) из KNOWN_PI, high_range_cursor.txt
-    и prime_intervals_log.txt (включая ранее найденные N-е простые).
+    Собирает актуальные монотонные пары (pi(X), X) и полную карту X -> pi(X)
+    из KNOWN_PI, чекпоинта, обоих курсоров и prime_intervals_log.txt (включая сохранённые p_N).
     """
-    by_x = {x_v: pi_v for x_v, pi_v in wp.KNOWN_PI.items() if pi_v is not None and pi_v > 0}
+    by_x = {x_v: pi_v for x_v, pi_v in wp.load_pi_map_from_log().items() if pi_v is not None and pi_v > 0 and x_v > 0}
 
-    if os.path.exists(wp.LOG_TXT_FILE):
-        pat = re.compile(r"Всего простых pi\(X\)\s*:\s*([\d\s,]+?)\s*\(на отметке\s*([\d\s,]+?)\s*\)")
-        with open(wp.LOG_TXT_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                m = pat.search(line)
-                if m:
-                    pi_v = int(m.group(1).replace(" ", "").replace(",", ""))
-                    x_v = int(m.group(2).replace(" ", "").replace(",", ""))
-                    by_x[x_v] = pi_v
-
-    cur = wp.load_high_cursor()
-    if cur is not None:
-        by_x[cur[0]] = cur[1]
-
-    if hasattr(wp, "load_backward_cursor"):
-        bcur = wp.load_backward_cursor()
-        if bcur is not None:
-            by_x[bcur[0]] = bcur[1]
-
-    # Отсеиваем устаревшие немонотонные записи
+    # Отсеиваем устаревшие немонотонные записи (если ранний прогон шёл до дозаписи тома)
     clean_pairs = []
     min_pi_seen = None
     for x_v, pi_v in sorted(by_x.items(), reverse=True):
@@ -106,11 +79,8 @@ def collect_anchors() -> tuple[list[tuple[int, int]], dict[int, int]]:
     return clean_pairs, by_x
 
 
-MR_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97)
-
-
 def is_prime_det(n: int) -> bool:
-    """Тест Миллера — Рабина по 25 простым основаниям (до 97) для n до 10^29+."""
+    """Детерминированный тест Миллера — Рабина (25 простых оснований до 97) для n <= 10^29+."""
     if n < 2:
         return False
     for p in MR_BASES:
@@ -134,11 +104,11 @@ def is_prime_det(n: int) -> bool:
 
 
 def _next_prime_after(x: int) -> int:
-    cand = x + 1 if (x & 1) == 0 else x + 2
-    if x < 2:
+    cand = max(2, x + 1)
+    if cand == 2:
         return 2
-    if x == 2:
-        return 3
+    if (cand & 1) == 0:
+        cand += 1
     while not is_prime_det(cand):
         cand += 2
     return cand
@@ -149,7 +119,9 @@ def _prev_prime_before(x: int) -> int | None:
         return None
     if x == 3:
         return 2
-    cand = x - 1 if (x & 1) == 0 else x - 2
+    cand = x - 1
+    if (cand & 1) == 0:
+        cand -= 1
     while cand >= 3:
         if is_prime_det(cand):
             return cand
@@ -158,15 +130,14 @@ def _prev_prime_before(x: int) -> int | None:
 
 
 def _scan_subrange(args: tuple[int, int]) -> list[int]:
-    """Просеивает подокно [win_start, win_end] и возвращает список всех простых в нём."""
     win_start, win_end = args
-    small_found = []
-    if win_start <= 2 <= win_end:
-        small_found.append(2)
-    if win_start <= 3 <= win_end:
-        small_found.append(3)
-    if win_start <= 5 <= win_end:
-        small_found.append(5)
+    if win_end < 2 or win_end < win_start:
+        return []
+
+    prefix = []
+    for sp in (2, 3, 5):
+        if win_start <= sp <= win_end:
+            prefix.append(sp)
 
     win_start = max(win_start, 7)
     if (win_start & 1) == 0:
@@ -174,7 +145,7 @@ def _scan_subrange(args: tuple[int, int]) -> list[int]:
     if (win_end & 1) == 0:
         win_end -= 1
     if win_end < win_start:
-        return small_found
+        return prefix
 
     odd_len = (win_end - win_start) // 2 + 1
     sieve = bytearray(b"\x01") * odd_len
@@ -184,8 +155,8 @@ def _scan_subrange(args: tuple[int, int]) -> list[int]:
         st = win_start if rem == 0 else win_start + (d - rem)
         if (st & 1) == 0:
             st += d
-        idx = (st - win_start) // 2
-        if idx < odd_len:
+        if st <= win_end:
+            idx = (st - win_start) // 2
             sieve[idx::d] = bytearray(len(range(idx, odd_len, d)))
 
     for p in _get_small_primes():
@@ -199,42 +170,37 @@ def _scan_subrange(args: tuple[int, int]) -> list[int]:
             idx = (st - win_start) // 2
             sieve[idx::p] = bytearray(len(range(idx, odd_len, p)))
 
-    primes = small_found
-    primes.extend(
+    return prefix + [
         win_start + 2 * idx
         for idx in range(odd_len)
         if sieve[idx] and is_prime_det(win_start + 2 * idx)
-    )
-    return primes
+    ]
 
 
 def advance_exact_primes(x_start: int, pi_start: int, target_n: int, n_threads: int = 11) -> tuple[int | None, int, int]:
-    """Добирает оставшиеся target_n - pi_start простых чисел вперёд от x_start."""
+    """Добирает target_n - pi_start простых чисел вперёд от x_start."""
+    rem_need = target_n - pi_start
     curr_pi = pi_start
-    prev_p = _prev_prime_before(x_start + 1) if target_n - pi_start == 1 else None
+    prev_p = _prev_prime_before(x_start + 1) if rem_need == 1 else None
     found_p = None
     next_p = None
 
-    est_span = max(4_000, int((target_n - pi_start + 5) * math.log(max(16, x_start)) * 1.2))
-    if est_span <= 200_000 or n_threads <= 1:
-        cand = x_start + 1
+    if rem_need <= 500 or n_threads <= 1:
+        cand = x_start
         while next_p is None:
-            if is_prime_det(cand):
-                curr_pi += 1
-                if curr_pi == target_n - 1:
-                    prev_p = cand
-                elif curr_pi == target_n:
-                    found_p = cand
-                elif curr_pi == target_n + 1:
-                    next_p = cand
-                    break
-            cand += 1 if cand < 3 else (2 if (cand & 1) else 1)
+            cand = _next_prime_after(cand)
+            curr_pi += 1
+            if curr_pi == target_n - 1:
+                prev_p = cand
+            elif curr_pi == target_n:
+                found_p = cand
+            elif curr_pi == target_n + 1:
+                next_p = cand
         return prev_p, found_p, next_p
 
     cur = x_start
     chunk = 5_000_000
-    pool = ProcessPoolExecutor(max_workers=n_threads, initializer=_worker_init)
-    try:
+    with ProcessPoolExecutor(max_workers=n_threads) as pool:
         while next_p is None:
             step = (chunk + n_threads - 1) // n_threads
             if step % 2 != 0:
@@ -255,53 +221,53 @@ def advance_exact_primes(x_start: int, pi_start: int, target_n: int, n_threads: 
                 if next_p is not None:
                     break
             cur += chunk
-    except KeyboardInterrupt:
-        pool.shutdown(wait=False, cancel_futures=True)
-        raise wp.CalculationCancelled("Точный добор (Этап 2) прерван пользователем (Ctrl+C).")
-    else:
-        pool.shutdown(wait=True)
 
     return prev_p, found_p, next_p
 
 
 def retreat_exact_primes(x_right: int, pi_right: int, target_n: int, n_threads: int = 11) -> tuple[int | None, int, int]:
-    """Отступает назад от правой опорной точки (x_right, pi_right >= target_n) до target_n."""
+    """Отступает назад от правой опорной точки (x_right, pi_right) при pi_right >= target_n."""
+    rem_back = pi_right - target_n
     curr_pi = pi_right
-    next_p = _next_prime_after(x_right) if pi_right == target_n else None
+    next_p = _next_prime_after(x_right) if rem_back == 0 else None
     found_p = None
     prev_p = None
 
-    est_span = max(4_000, int((pi_right - target_n + 5) * math.log(max(16, x_right)) * 1.2))
-    if est_span <= 200_000 or n_threads <= 1:
-        cand = x_right
-        while prev_p is None and cand >= 2:
-            if is_prime_det(cand):
-                if curr_pi == target_n + 1:
-                    next_p = cand
-                elif curr_pi == target_n:
-                    found_p = cand
-                elif curr_pi == target_n - 1:
-                    prev_p = cand
-                    break
-                curr_pi -= 1
-            cand -= 1
+    if rem_back <= 500 or n_threads <= 1:
+        cand = x_right + 1
+        while prev_p is None:
+            cand = _prev_prime_before(cand)
+            if cand is None:
+                break
+            if curr_pi == target_n + 1:
+                next_p = cand
+            elif curr_pi == target_n:
+                found_p = cand
+            elif curr_pi == target_n - 1:
+                prev_p = cand
+                break
+            curr_pi -= 1
         return prev_p, found_p, next_p
 
     cur = x_right
     chunk = 5_000_000
-    pool = ProcessPoolExecutor(max_workers=n_threads, initializer=_worker_init)
-    try:
+    with ProcessPoolExecutor(max_workers=n_threads) as pool:
         while prev_p is None and cur >= 2:
             win_lo = max(2, cur - chunk + 1)
-            span = cur - win_lo + 1
+            win_hi = cur
+            span = win_hi - win_lo + 1
             step = (span + n_threads - 1) // n_threads
             if step % 2 != 0:
                 step += 1
-            tasks = [(win_lo + i * step, min(cur, win_lo + (i + 1) * step - 1)) for i in range(n_threads)]
-            tasks = [t for t in tasks if t[0] <= t[1]]
 
-            sub_lists = list(pool.map(_scan_subrange, tasks))
-            for sub_primes in reversed(sub_lists):
+            tasks = []
+            hi_t = win_hi
+            while hi_t >= win_lo:
+                lo_t = max(win_lo, hi_t - step + 1)
+                tasks.append((lo_t, hi_t))
+                hi_t = lo_t - 1
+
+            for sub_primes in pool.map(_scan_subrange, tasks):
                 for cand in reversed(sub_primes):
                     if curr_pi == target_n + 1:
                         next_p = cand
@@ -314,157 +280,8 @@ def retreat_exact_primes(x_right: int, pi_right: int, target_n: int, n_threads: 
                 if prev_p is not None:
                     break
             cur = win_lo - 1
-    except KeyboardInterrupt:
-        pool.shutdown(wait=False, cancel_futures=True)
-        raise wp.CalculationCancelled("Точный отступ (Этап 2) прерван пользователем (Ctrl+C).")
-    else:
-        pool.shutdown(wait=True)
 
     return prev_p, found_p, next_p
-
-
-def run_bridge_stage1(lib, x_base: int, pi_base: int, x_bridge: int, n_threads: int) -> int:
-    """
-    Выполняет Этап 1 — волновой мост (x_base ; x_bridge].
-    Если мост занимает >= 2 блоков (> 2*10^11 чисел), автоматически использует Супер-окно v3
-    сериями по wp.SUPER_WINDOW_BLOCKS блоков, сохраняя каждый блок моста в prime_intervals_log.txt.
-    """
-    bridge_len = x_bridge - x_base
-    print(f"Этап 1: волновой проход (X_base ; {wp.fmt(x_bridge)}] (L = {wp.fmt(bridge_len)})...")
-
-    # Проверяем, выгодно ли задействовать Супер-окно (X > 10^18 и длина моста >= 2 автоблоков)
-    if x_bridge > wp.RAM_WAVE_LIMIT_X and getattr(wp, "SUPER_WINDOW_BLOCKS", 1) > 1 and hasattr(wp, "run_super_window_c"):
-        b_s_all = max(x_base + 1, 7) // 30
-        b_e_all = x_bridge // 30
-        tot_b_all = b_e_all - b_s_all + 1
-        blk_l_est = wp.choose_auto_block(x_bridge, tot_b_all, True)
-        tot_blks = (tot_b_all + blk_l_est - 1) // blk_l_est
-
-        if tot_blks >= 2:
-            sub_x = x_base
-            sub_pi = pi_base
-            series_idx = 0
-            while sub_x < x_bridge:
-                series_idx += 1
-                sub_b_s = max(sub_x + 1, 7) // 30
-                sub_end = min(x_bridge, (sub_b_s + wp.SUPER_WINDOW_BLOCKS * blk_l_est) * 30 - 1)
-                t_s = time.perf_counter()
-                chunk_list = wp.run_super_window_c(lib, sub_x, sub_end, sub_pi, n_threads)
-                dt_s = time.perf_counter() - t_s
-
-                if chunk_list is None:
-                    # Например, не хватило места под временные файлы — откатываемся на обычный run_range_c
-                    t_fb = time.perf_counter()
-                    res_fb = wp.run_range_c(lib, sub_x, sub_end, sub_pi, None, None, None, None, None, n_threads)
-                    dt_fb = time.perf_counter() - t_fb
-                    sub_pi = res_fb["pi_total"]
-                    if sub_pi is not None:
-                        s1_report = wp.format_report(f"Мост FindNthPrime ({n_threads} потоков)", sub_x, sub_end, sub_end - sub_x, res_fb, dt_fb)
-                        append_to_log(s1_report)
-                        print(f"Промежуточная точка моста сохранена в {wp.LOG_TXT_FILE}: pi({wp.fmt(sub_end)}) = {wp.fmt(sub_pi)}")
-                else:
-                    dt_each = dt_s / max(1, len(chunk_list))
-                    for idx_b, (bx0, bx1, bres) in enumerate(chunk_list, 1):
-                        sub_pi = bres["pi_total"]
-                        if sub_pi is not None:
-                            s1_lbl = f"Мост FindNthPrime Супер-окно #{series_idx} [{idx_b}/{len(chunk_list)}, {n_threads} потоков]"
-                            s1_report = wp.format_report(s1_lbl, bx0, bx1, bx1 - bx0, bres, dt_each)
-                            append_to_log(s1_report)
-                    print(
-                        f"Серия моста #{series_idx} ({len(chunk_list)} бл.) сохранена в {wp.LOG_TXT_FILE}: "
-                        f"pi({wp.fmt(sub_end)}) = {wp.fmt(sub_pi)} за {dt_s:.1f} с"
-                    )
-                sub_x = sub_end
-            return sub_pi
-
-    # Одноблочный (или RAM <= 10^18) проход моста через run_range_c (параллельный CPU L3 || GPU L4)
-    t_s1 = time.perf_counter()
-    if x_base <= wp.RAM_WAVE_LIMIT_X:
-        pi_curr, primes, h1_hi, h1_lo, h2_hi, h2_lo = wp.build_initial_state_c(lib, x_base, n_threads)
-    else:
-        pi_curr, primes, h1_hi, h1_lo, h2_hi, h2_lo = pi_base, None, None, None, None, None
-    res = wp.run_range_c(lib, x_base, x_bridge, pi_curr, primes, h1_hi, h1_lo, h2_hi, h2_lo, n_threads)
-    dt_s1 = time.perf_counter() - t_s1
-    pi_bridge = res["pi_total"]
-
-    if pi_bridge is not None:
-        s1_label = f"Мост FindNthPrime ({n_threads} потоков)"
-        s1_report = wp.format_report(s1_label, x_base, x_bridge, x_bridge - x_base, res, dt_s1)
-        append_to_log(s1_report)
-        print(f"Промежуточная точка моста сохранена в {wp.LOG_TXT_FILE}: pi({wp.fmt(x_bridge)}) = {wp.fmt(pi_bridge)}")
-    return pi_bridge
-
-
-def run_bridge_stage1_backward(lib, x_right: int, pi_right: int, x_bridge: int, n_threads: int) -> int:
-    """
-    Выполняет Этап 1 (назад) — волновой мост (x_bridge ; x_right] от правой опорной точки.
-    Если мост занимает >= 2 блоков (> 2*10^11 чисел), автоматически использует Супер-окно
-    сериями по wp.SUPER_WINDOW_BLOCKS блоков, сохраняя каждый блок в prime_intervals_log.txt.
-    """
-    bridge_len = x_right - x_bridge
-    print(f"Этап 1 (назад): волновой проход ({wp.fmt(x_bridge)} ; X_right] (L = {wp.fmt(bridge_len)})...")
-
-    if x_right > wp.RAM_WAVE_LIMIT_X and getattr(wp, "SUPER_WINDOW_BLOCKS", 1) > 1 and hasattr(wp, "run_super_window_c"):
-        b_s_all = max(x_bridge + 1, 7) // 30
-        b_e_all = x_right // 30
-        tot_b_all = b_e_all - b_s_all + 1
-        blk_l_est = wp.choose_auto_block(x_right, tot_b_all, True)
-        tot_blks = (tot_b_all + blk_l_est - 1) // blk_l_est
-
-        if tot_blks >= 2:
-            sub_hi = x_right
-            sub_pi = pi_right
-            series_idx = 0
-            while sub_hi > x_bridge:
-                series_idx += 1
-                sub_b_e = sub_hi // 30
-                sub_b_s_cand = sub_b_e - wp.SUPER_WINDOW_BLOCKS * blk_l_est + 1
-                sub_lo = max(x_bridge, sub_b_s_cand * 30 - 1)
-                t_s = time.perf_counter()
-                chunk_list = wp.run_super_window_c(lib, sub_lo, sub_hi, None, n_threads)
-                dt_s = time.perf_counter() - t_s
-
-                if chunk_list is None:
-                    t_fb = time.perf_counter()
-                    res_fb = wp.run_range_c(lib, sub_lo, sub_hi, None, None, None, None, None, None, n_threads)
-                    dt_fb = time.perf_counter() - t_fb
-                    sub_pi -= res_fb["found"]
-                    res_fb["pi_total"] = sub_pi
-                    res_fb["pi_mark_x"] = sub_lo
-                    s1_report = wp.format_report(
-                        f"Обратный мост FindNthPrime ({n_threads} потоков)",
-                        sub_lo, sub_hi, sub_hi - sub_lo, res_fb, dt_fb,
-                    )
-                    append_to_log(s1_report)
-                    print(f"Промежуточная точка обратного моста сохранена в {wp.LOG_TXT_FILE}: pi({wp.fmt(sub_lo)}) = {wp.fmt(sub_pi)}")
-                else:
-                    dt_each = dt_s / max(1, len(chunk_list))
-                    for idx_b, (bx0, bx1, bres) in enumerate(reversed(chunk_list), 1):
-                        sub_pi -= bres["found"]
-                        bres["pi_total"] = sub_pi
-                        bres["pi_mark_x"] = bx0
-                        s1_lbl = f"Обратный мост FindNthPrime Супер-окно #{series_idx} [{idx_b}/{len(chunk_list)}, {n_threads} потоков]"
-                        s1_report = wp.format_report(s1_lbl, bx0, bx1, bx1 - bx0, bres, dt_each)
-                        append_to_log(s1_report)
-                    print(
-                        f"Серия обратного моста #{series_idx} ({len(chunk_list)} бл.) сохранена в {wp.LOG_TXT_FILE}: "
-                        f"pi({wp.fmt(sub_lo)}) = {wp.fmt(sub_pi)} за {dt_s:.1f} с"
-                    )
-                sub_hi = sub_lo
-            return sub_pi
-
-    t_s1 = time.perf_counter()
-    res = wp.run_range_c(lib, x_bridge, x_right, None, None, None, None, None, None, n_threads)
-    dt_s1 = time.perf_counter() - t_s1
-    pi_bridge = pi_right - res["found"]
-    res["pi_total"] = pi_bridge
-    res["pi_mark_x"] = x_bridge
-
-    s1_label = f"Обратный мост FindNthPrime ({n_threads} потоков)"
-    s1_report = wp.format_report(s1_label, x_bridge, x_right, x_right - x_bridge, res, dt_s1)
-    append_to_log(s1_report)
-    print(f"Промежуточная точка обратного моста сохранена в {wp.LOG_TXT_FILE}: pi({wp.fmt(x_bridge)}) = {wp.fmt(pi_bridge)}")
-    return pi_bridge
 
 
 def format_nth_log_entry(
@@ -492,7 +309,7 @@ def format_nth_log_entry(
 
     lines = [
         "========================================================================",
-        f"Дата и время расчёта : {now_str} | Режим: Поиск N-го простого (FindNthPrime, {n_threads} потоков, {direction_note})",
+        f"Дата и время расчёта : {now_str} | Режим: Поиск N-го простого (FindNthPrime v5.5, {n_threads} потоков, {direction_note})",
         f"Отрезок чисел        : ({wp.fmt(range_lo)} ; {wp.fmt(range_hi)}]",
         f"Величина отрезка L   : {wp.fmt(range_hi - range_lo)}",
         f"Порядковый номер N   : {wp.fmt(target_n)}",
@@ -514,32 +331,181 @@ def format_nth_log_entry(
 def append_to_log(text: str) -> None:
     with open(wp.LOG_TXT_FILE, "a", encoding="utf-8") as log_f:
         log_f.write(text + "\n")
+        log_f.flush()
 
 
-def _run_find_nth_main():
-    print("=== ПОИСК N-ГО ПРОСТОГО ЧИСЛА ПО ВОЛНОВОЙ БАЗЕ (MOD-30 + GPU + СУПЕР-ОКНО) ===")
+def run_wave_bridge_v55(lib, x_base: int, x_bridge: int, pi_base: int, n_threads: int) -> tuple[int, int]:
+    """
+    Выполняет Этап 1 (волновой проход (x_base ; x_bridge]) с поддержкой Супер-окна v5.5,
+    авто-ОЗУ, автобаланса CPU/GPU из hw_profile.json и поблочным сохранением в prime_intervals_log.txt.
+    Не изменяет high_range_cursor.txt (update_cursor=False).
+    """
+    if x_bridge <= x_base:
+        return x_base, pi_base
+
+    # Проверяем, выгодно ли разбить мост на серии Супер-окон
+    if x_bridge > wp.RAM_WAVE_LIMIT_X and wp.SUPER_WINDOW_BLOCKS > 1 and math.isqrt(x_bridge) > wp.SUPER_WINDOW_SPLIT_P:
+        b_s_all = max(x_base + 1, 7) // 30
+        b_e_all = x_bridge // 30
+        tot_b_all = b_e_all - b_s_all + 1
+        blk_len_est = wp.choose_auto_block(x_bridge, tot_b_all, True)
+        tot_blks_all = (tot_b_all + blk_len_est - 1) // blk_len_est
+
+        if tot_blks_all >= 2:
+            eff_sw_k = wp.choose_safe_super_blocks(wp.SUPER_WINDOW_BLOCKS, blk_len_est)
+            if eff_sw_k >= 2:
+                use_live = hasattr(lib, "sieve_super_window_ex_c")
+                sub_x = x_base
+                sub_pi = pi_base
+                series_num = 0
+                est_series = (tot_blks_all + eff_sw_k - 1) // eff_sw_k
+
+                while sub_x < x_bridge:
+                    rem_b_s = max(sub_x + 1, 7) // 30
+                    rem_b_e = x_bridge // 30
+                    rem_b_tot = rem_b_e - rem_b_s + 1
+                    rem_blks = (rem_b_tot + blk_len_est - 1) // blk_len_est
+                    if rem_blks < 2:
+                        break
+
+                    series_num += 1
+                    sub_end = min(x_bridge, (rem_b_s + eff_sw_k * blk_len_est) * 30 - 1)
+                    ser_lbl = f"Мост FindNthPrime ({n_threads} потоков, Супер-окно #{series_num}/{est_series})"
+                    print(
+                        f"\n[Этап 1 | Серия #{series_num}/{est_series}] "
+                        f"({wp.fmt(sub_x)} ; {wp.fmt(sub_end)}] (L = {wp.fmt(sub_end - sub_x)})..."
+                    )
+
+                    t_ser = time.perf_counter()
+
+                    def _on_bridge_blk(step_num, tot_k, bx0, bx1, bres, amort_sec, _lbl=ser_lbl):
+                        rep = wp.format_report(f"{_lbl} [бл.{step_num}/{tot_k}]", bx0, bx1, bx1 - bx0, bres, amort_sec)
+                        print("\n" + rep)
+                        append_to_log(rep)
+
+                    chunk_list = wp.run_super_window_c(
+                        lib, sub_x, sub_end, sub_pi, n_threads,
+                        custom_block=blk_len_est,
+                        reverse_order=False,
+                        on_block_done=_on_bridge_blk if use_live else None,
+                        mode_label=ser_lbl,
+                        enable_resume_save=False,
+                        update_cursor=False,
+                    )
+                    if chunk_list is None:
+                        break
+
+                    dt_ser = time.perf_counter() - t_ser
+                    if use_live:
+                        sub_pi = chunk_list[-1][2]["pi_total"]
+                    else:
+                        dt_each = dt_ser / max(1, len(chunk_list))
+                        for idx_b, (bx0, bx1, bres) in enumerate(chunk_list, 1):
+                            sub_pi = bres["pi_total"]
+                            rep = wp.format_report(f"{ser_lbl} [бл.{idx_b}/{len(chunk_list)}]", bx0, bx1, bx1 - bx0, bres, dt_each)
+                            append_to_log(rep)
+
+                    ser_found = sum(r["found"] for _, _, r in chunk_list)
+                    spd = (sub_end - sub_x) / dt_ser if dt_ser > 0 else 0
+                    print(
+                        f"  [Серия #{series_num} завершена] +{wp.fmt(ser_found)} простых за {dt_ser:.1f} с "
+                        f"({wp.fmt(int(spd))} чисел/с) | pi({wp.fmt(sub_end)}) = {wp.fmt(sub_pi)}"
+                    )
+                    sub_x = sub_end
+
+                # Добираем оставшийся одиночный хвостовой блок (если остался < 2 блоков)
+                if sub_x < x_bridge:
+                    print(f"\n[Этап 1 | Финальный блок моста] ({wp.fmt(sub_x)} ; {wp.fmt(x_bridge)}] (L = {wp.fmt(x_bridge - sub_x)})...")
+                    t_tail = time.perf_counter()
+                    res_t = wp.run_range_c(lib, sub_x, x_bridge, sub_pi, None, None, None, None, None, n_threads)
+                    dt_tail = time.perf_counter() - t_tail
+                    sub_pi = res_t["pi_total"]
+                    if sub_pi is not None:
+                        rep_t = wp.format_report(f"Мост FindNthPrime ({n_threads} потоков)", sub_x, x_bridge, x_bridge - sub_x, res_t, dt_tail)
+                        append_to_log(rep_t)
+                        print(f"Промежуточная точка моста сохранена в {wp.LOG_TXT_FILE}: pi({wp.fmt(x_bridge)}) = {wp.fmt(sub_pi)}")
+                    sub_x = x_bridge
+
+                return sub_x, sub_pi
+
+    # Одиночный волновой проход (или малый диапазон X <= RAM_WAVE_LIMIT_X)
+    print(f"Этап 1: волновой проход ({wp.fmt(x_base)} ; {wp.fmt(x_bridge)}] (L = {wp.fmt(x_bridge - x_base)})...")
+    t_s1 = time.perf_counter()
+    if x_base <= wp.RAM_WAVE_LIMIT_X and x_bridge <= wp.RAM_WAVE_LIMIT_X:
+        pi_curr, primes, h1_hi, h1_lo, h2_hi, h2_lo = wp.build_initial_state_c(lib, x_base, n_threads)
+    else:
+        pi_curr, primes, h1_hi, h1_lo, h2_hi, h2_lo = pi_base, None, None, None, None, None
+
+    res = wp.run_range_c(lib, x_base, x_bridge, pi_curr, primes, h1_hi, h1_lo, h2_hi, h2_lo, n_threads)
+    dt_s1 = time.perf_counter() - t_s1
+    pi_bridge = res["pi_total"]
+
+    if pi_bridge is not None:
+        s1_label = f"Мост FindNthPrime ({n_threads} потоков)"
+        s1_report = wp.format_report(s1_label, x_base, x_bridge, x_bridge - x_base, res, dt_s1)
+        append_to_log(s1_report)
+        print(f"Промежуточная точка моста сохранена в {wp.LOG_TXT_FILE}: pi({wp.fmt(x_bridge)}) = {wp.fmt(pi_bridge)}")
+    return x_bridge, pi_bridge
+
+
+def main():
+    try:
+        _run_interactive_main()
+    except (KeyboardInterrupt, wp.CalculationCancelled) as exc:
+        msg = str(exc).strip() or "Поиск прерван пользователем (Ctrl+C)."
+        print(f"\n[Остановлено] {msg}")
+        print(f"Ранее сохранённые промежуточные блоки моста в {wp.LOG_TXT_FILE} не повреждены.")
+
+
+def _run_interactive_main():
+    print("=== ПОИСК N-ГО ПРОСТОГО ЧИСЛА ПО ВОЛНОВОЙ БАЗЕ v5.5 (MOD-30 + GPU + СУПЕР-ОКНО + АВТОБАЛАНС) ===")
+    wp.load_or_create_config()
     lib = wp.compile_or_load_dll()
+
     max_hw = lib.get_openmp_info_c()
-    default_t = min(wp.DEFAULT_THREADS, max_hw) if max_hw > 1 else 1
+    default_t = wp.choose_default_threads(max_hw)
     free_t = max_hw - default_t
-    free_note = f", {free_t} поток оставлен системе" if free_t > 0 else ""
+    free_note = f", {free_t} оставлено системе" if free_t > 0 else ""
     print(f"Доступно логических потоков CPU: {max_hw} (по умолчанию используем {default_t}{free_note})")
 
-    if getattr(wp, "USE_GPU_TAIL", False) and hasattr(lib, "get_gpu_tail_info_c"):
+    if hasattr(lib, "get_cpu_caps_c"):
+        c_avx2 = ctypes.c_int(0)
+        c_popcnt = ctypes.c_int(0)
+        lib.get_cpu_caps_c(ctypes.byref(c_avx2), ctypes.byref(c_popcnt))
+        isa_parts = ["AVX2" if c_avx2.value else "SSE2/скалярный"]
+        if c_popcnt.value:
+            isa_parts.append("POPCNT")
+        print(f"Набор инструкций CPU (рантайм) : {' + '.join(isa_parts)}")
+
+    ram_info = wp.get_system_ram_bytes()
+    if ram_info is not None:
+        auto_b30 = wp.choose_auto_block(10**27, 10**12, True)
+        safe_k = wp.choose_safe_super_blocks(wp.SUPER_WINDOW_BLOCKS, auto_b30)
+        print(
+            f"Оперативная память (RAM)       : {wp.fmt_bytes(ram_info[0])} "
+            f"(свободно: {wp.fmt_bytes(ram_info[1])} | автоблок Mod-30: {wp.fmt_bytes(auto_b30)} | Супер-окно: до {safe_k} бл.)"
+        )
+    print(f"Конфигурация                   : {wp.CONFIG_FILE} (корзины: {wp.SUPER_WINDOW_DIR})")
+
+    gpu_info_str = ""
+    if wp.USE_GPU_TAIL and hasattr(lib, "get_gpu_tail_info_c"):
         gbuf = ctypes.create_string_buffer(256)
         if lib.get_gpu_tail_info_c(gbuf, 256) == 0:
             gpu_info_str = gbuf.value.decode("utf-8", errors="replace")
-            print(f"Ускоритель хвоста L4 (GPU): {gpu_info_str} [gpu_tail.dll активен]")
+            print(f"Ускоритель хвоста L4 (GPU)     : {gpu_info_str} [gpu_tail.dll активен]")
         else:
-            print("Ускоритель хвоста L4 (GPU): gpu_tail.dll не найден/недоступен -> резерв CPU L4")
-    elif not getattr(wp, "USE_GPU_TAIL", True):
-        print("Ускоритель хвоста L4 (GPU): отключён настройкой USE_GPU_TAIL = False")
-    print("Подсказка: в любой момент можно нажать Ctrl+C для безопасной остановки поиска.")
+            print("Ускоритель хвоста L4 (GPU)     : gpu_tail.dll не найден/недоступен -> резерв CPU L4")
+    elif not wp.USE_GPU_TAIL:
+        print("Ускоритель хвоста L4 (GPU)     : отключён настройкой use_gpu_tail = false")
+    print("Подсказка: Ctrl+C — безопасная остановка; флаг --recalibrate — повторный замер CPU/GPU.")
 
     raw_t = input(f"Количество потоков [Enter = {default_t}]: ").strip()
     n_threads = default_t if raw_t == "" else max(1, min(max_hw, int(raw_t)))
 
-    raw_n = input("Введите порядковый номер простого числа N (например, 16 352 460 426 841 720 000 000 000): ").strip()
+    force_recal = any(arg in ("--recalibrate", "-r") for arg in sys.argv[1:])
+    wp.load_or_calibrate_hw_profile(lib, n_threads, gpu_info_str, force_recalibrate=force_recal)
+
+    raw_n = input("Введите порядковый номер простого числа N (например, 10^24 + 10^12): ").strip()
     target_n = wp.parse_number(raw_n)
     if target_n < 1:
         print("Номер N должен быть >= 1.")
@@ -573,15 +539,14 @@ def _run_find_nth_main():
     x_est = estimate_x_from_anchor(x_base, pi_base, target_n)
     delta_left_x = max(0, x_est - x_base)
 
-    # Проверяем, не находится ли правая опорная точка ближе левой (поддерживает и дальний обратный мост)
+    # Проверяем, не находится ли правая опорная точка ближе левой (в пределах локального отступа)
     use_right_anchor = False
     pi_right = x_right = None
-    delta_right_x = None
     if right_anchors:
         pi_right, x_right = right_anchors[0]
         x_est_r = estimate_x_from_anchor(x_right, pi_right, target_n)
         delta_right_x = max(0, x_right - x_est_r)
-        if delta_right_x < delta_left_x:
+        if delta_right_x <= LOCAL_EXACT_LIMIT_X and delta_right_x < delta_left_x:
             use_right_anchor = True
             x_est = x_est_r
 
@@ -595,31 +560,11 @@ def _run_find_nth_main():
         print(f"\nБлижайшая опорная точка : X = {wp.fmt(x_right)} | pi(X) = {wp.fmt(pi_right)} (справа)")
         print(f"Расстояние по простым   : dN = -{wp.fmt(delta_n)}")
         print(f"Оценка по Li(X)         : p_N ~ {wp.fmt(x_est)}")
-
-        if delta_right_x <= LOCAL_EXACT_LIMIT_X:
-            x_bridge = x_right
-            pi_bridge = pi_right
-        else:
-            margin = max(200_000, int(6.0 * math.sqrt(max(1, delta_n)) * math.log(max(16, x_est))))
-            x_bridge = min(x_right, x_est + margin)
-            if x_bridge < x_right:
-                pi_bridge = run_bridge_stage1_backward(lib, x_right, pi_right, x_bridge, n_threads)
-            else:
-                pi_bridge = pi_right
-
-        saved_anchor_x = x_bridge
-        saved_anchor_pi = pi_bridge
-
-        if pi_bridge >= target_n:
-            rem_bwd = pi_bridge - target_n
-            print(f"Точный отступ на {wp.fmt(rem_bwd)} простых назад от {wp.fmt(x_bridge)}...")
-            prev_p, found_p, next_p = retreat_exact_primes(x_bridge, pi_bridge, target_n, n_threads)
-            direction_note = "отступ после обратного моста" if x_bridge < x_right else "назад от правой опоры"
-        else:
-            rem_fwd = target_n - pi_bridge
-            print(f"Точка обратного моста недошла на {wp.fmt(rem_fwd)} простых — выполняем точный добор вперёд от {wp.fmt(x_bridge)}...")
-            prev_p, found_p, next_p = advance_exact_primes(x_bridge, pi_bridge, target_n, n_threads)
-            direction_note = "добор после обратного моста"
+        print(f"Точный отступ на {wp.fmt(delta_n)} простых назад от {wp.fmt(x_right)}...")
+        prev_p, found_p, next_p = retreat_exact_primes(x_right, pi_right, target_n, n_threads)
+        saved_anchor_x = x_right
+        saved_anchor_pi = pi_right
+        direction_note = "назад от правой опоры"
     else:
         delta_n = target_n - pi_base
         print(f"\nБлижайшая опорная точка : X = {wp.fmt(x_base)} | pi(X) = {wp.fmt(pi_base)}")
@@ -632,10 +577,7 @@ def _run_find_nth_main():
         else:
             margin = max(200_000, int(6.0 * math.sqrt(max(1, delta_n)) * math.log(max(16, x_est))))
             x_bridge = max(x_base, x_est - margin)
-            if x_bridge > x_base:
-                pi_bridge = run_bridge_stage1(lib, x_base, pi_base, x_bridge, n_threads)
-            else:
-                pi_bridge = pi_base
+            x_bridge, pi_bridge = run_wave_bridge_v55(lib, x_base, x_bridge, pi_base, n_threads)
 
         saved_anchor_x = x_bridge
         saved_anchor_pi = pi_bridge
@@ -676,15 +618,6 @@ def _run_find_nth_main():
     print(f"Полное время поиска     : {elapsed:.3f} с")
     print(f"Опорная точка сохранена : {wp.LOG_TXT_FILE} (pi({wp.fmt(found_p)}) = {wp.fmt(target_n)})")
     print("========================================================================")
-
-
-def main():
-    try:
-        _run_find_nth_main()
-    except (KeyboardInterrupt, wp.CalculationCancelled) as exc:
-        msg = str(exc).strip() or "Поиск прерван пользователем (Ctrl+C)."
-        print(f"\n[Остановлено] {msg}")
-        print("Временные файлы очищены, уже пройденные точки в журнале сохранены.")
 
 
 if __name__ == "__main__":
