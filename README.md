@@ -20,7 +20,7 @@ p(10^24 + 10^12) = 58 310 039 994 895 911 933 558 227
 
 This repository contains the source code, architecture overview, and verification logs for finding the exact (10<sup>24</sup> + 10<sup>12</sup>)-th prime number using a custom segmented prime sieve ("Wave Theory" model) accelerated by hybrid CPU/GPU execution on a standard consumer desktop PC.
 - Detailed technical specification: [ARCHITECTURE.md](ARCHITECTURE.md) | [ARCHITECTURE_RU.md](ARCHITECTURE_RU.md)
-- * Build, configuration & deployment guide (v5.5): [DEPLOYMENT.md](DEPLOYMENT.md) | [DEPLOYMENT_RU.md](DEPLOYMENT_RU.md)
+- Build, configuration & deployment guide (v5.5): [DEPLOYMENT.md](DEPLOYMENT.md) | [DEPLOYMENT_RU.md](DEPLOYMENT_RU.md)
 
 ### Key Architectural Features
 1. **Modulo-30 Wheel Factorization ("30-blocks"):**
