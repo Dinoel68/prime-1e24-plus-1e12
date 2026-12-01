@@ -20,6 +20,7 @@ p(10^24 + 10^12) = 58 310 039 994 895 911 933 558 227
 
 This repository contains the source code, architecture overview, and verification logs for finding the exact (10<sup>24</sup> + 10<sup>12</sup>)-th prime number using a custom segmented prime sieve ("Wave Theory" model) accelerated by hybrid CPU/GPU execution on a standard consumer desktop PC.
 - Detailed technical specification: [ARCHITECTURE.md](ARCHITECTURE.md) | [ARCHITECTURE_RU.md](ARCHITECTURE_RU.md)
+- * Build, configuration & deployment guide (v5.5): [DEPLOYMENT.md](DEPLOYMENT.md) | [DEPLOYMENT_RU.md](DEPLOYMENT_RU.md)
 
 ### Key Architectural Features
 1. **Modulo-30 Wheel Factorization ("30-blocks"):**
@@ -30,6 +31,9 @@ This repository contains the source code, architecture overview, and verificatio
    Using `.idx` metadata, inactive prime rays ("dormant waves") that do not hit the current segment of length L = 2 × 10<sup>11</sup> are skipped prior to sieving. On a typical window, over **99.3%** of the 2.134 × 10<sup>12</sup> stored waves are pruned, leaving only ~1.445 × 10<sup>10</sup> active rays.
 4. **Hybrid C/OpenMP + GPU OpenCL Engine:**
    Workload is dynamically auto-balanced between CPU threads (11 OpenMP worker threads) and GPU (OpenCL). After iterative algorithmic improvements between Nov 16 and Nov 27, sustained throughput reached **720M – 810M integers/sec** at the 5.83 × 10<sup>25</sup> scale.
+5. **Bidirectional Sieving & $N$-th Prime Search:**
+   Supports both forward and backward interval traversal (`backward_range_cursor.txt`) as well as left- or right-anchored $N$-th prime search (`FindNthPrime.py`) using a 5-point Gauss-Legendre $\operatorname{Li}(X)$ solver.
+
 
 ---
 
