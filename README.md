@@ -32,7 +32,7 @@ This repository contains the source code, architecture overview, and verificatio
 4. **Hybrid C/OpenMP + GPU OpenCL Engine:**
    Workload is dynamically auto-balanced between CPU threads (11 OpenMP worker threads) and GPU (OpenCL). After iterative algorithmic improvements between Nov 16 and Nov 27, sustained throughput reached **720M – 810M integers/sec** at the 5.83 × 10<sup>25</sup> scale.
 5. **Bidirectional Sieving & $N$-th Prime Search:**
-   Supports both forward and backward interval traversal (`backward_range_cursor.txt`) as well as left- or right-anchored $N$-th prime search (`FindNthPrime.py`) using a 5-point Gauss-Legendre $\operatorname{Li}(X)$ solver.
+   Supports both forward and backward interval traversal (`backward_range_cursor.txt`) as well as left- or right-anchored $N$-th prime search (`FindNthPrime.py`) using a 5-point Gauss-Legendre solver.
 
 
 ---
