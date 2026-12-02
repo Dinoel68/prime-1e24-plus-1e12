@@ -49,10 +49,11 @@ This repository contains the source code, architecture overview, and verificatio
 
 ## Repository Structure
 
-* `/src` — C/OpenMP core DLL, host runner, and OpenCL kernels.
+* `/src/en` — English-interface release: C/OpenMP core DLL, OpenCL kernels, and Python runners (`WindowPrime6.py`, `FindNthPrime.py`).
+* `/src/ru` — Russian-interface release: full Russian UI & console output version of the v5.5 engine.
 * `/logs` — Calculation logs with intermediate checkpoints π(X) every 2 × 10<sup>11</sup> integers.
+* `/docs` — Architectural diagrams and pipeline flowcharts.
 * `README_RU.md` — Описание проекта на русском языке.
-
 ---
 
 ## Independent Verification
