@@ -6,6 +6,8 @@ A universal, high-performance suite for counting primes across arbitrary interva
 
 ## 1. Package Contents for Deploying to Another PC
 
+> **Language Versions:** Choose either `/src/en` (English interface & console output) or `/src/ru` (Russian interface & console output). Both directories contain self-contained, identical computational engines.
+
 ### Required Files (Place in the Same Directory)
 
 | File | Description |
