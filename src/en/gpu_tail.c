@@ -1,5 +1,5 @@
 /* ============================================================================
- * gpu_tail.c — Универсальный скоростной OpenCL 1.2 ускоритель Mod-30 (v5.5.4)
+ * gpu_tail.c — Универсальный скоростной OpenCL 1.2 ускоритель Mod-30 (v5.6.0 — R0 < L + Тейлор по X0)
  *
  * Совместим с любыми видеокартами OpenCL 1.2+ (NVIDIA, AMD Radeon, Intel Arc/Xe/UHD):
  *  - Динамическая загрузка системного OpenCL.dll / libOpenCL.so без CUDA/OpenCL SDK.
@@ -392,6 +392,11 @@ static const char *OPENCL_KERNEL_SRC =
 "    0,  0, 0, 17, 0, 0, 0, 0, 0, 29\n"
 "};\n"
 "__constant ulong C30_BIT8[8] = { 1UL, 13UL, 11UL, 7UL, 23UL, 19UL, 17UL, 29UL };\n"
+"__constant char MOD30_BIT_CL[30] = {\n"
+"    -1,  0, -1, -1, -1, -1, -1,  1, -1, -1,\n"
+"    -1,  2, -1,  3, -1, -1, -1,  4, -1,  5,\n"
+"    -1, -1, -1,  6, -1, -1, -1, -1, -1,  7\n"
+"};\n"
 "__constant uchar BIT64_OFF30[64] = {\n"
 "      1,   7,  11,  13,  17,  19,  23,  29,\n"
 "     31,  37,  41,  43,  47,  49,  53,  59,\n"
@@ -916,6 +921,324 @@ static const char *OPENCL_KERNEL_SRC =
 "        }\n"
 "    }\n"
 "    FLUSH_AND_REDUCE_K3(lid, valid_seg, seg_base_idx, seg_id, wg_hits, wg_cnt, wg_gbase, d_hits, d_hit_cnt, max_hits, d_wg_stats, l_waves, l_act, l_slp);\n"
+"}\n"
+"\n"
+"/* ==========================================================================\n"
+" * v5.6: Ускоренные ядра K3 по теореме единственного попадания R0 < L (X0 = 30*B)\n"
+" *   - Убраны C30_BIT8, neg_inv30, d2/d4/d6, j0..j7, sym, any_hit и tmp[8].\n"
+" *   - Сдвинутое на хосте q_mid = floor(X0/p_mid)+1 даёт r0 = qk*pk - X0 in [1, pk].\n"
+" *   - l_slp = (l_waves << 3) - l_act считается один раз после цикла.\n"
+" * ========================================================================== */\n"
+"#define EMIT_R0_SINGLE_LOCAL(r0, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act) do { \\\n"
+"    if ((r0) < (L_span)) { \\\n"
+"        if (((r0) & 1UL) != 0UL) { \\\n"
+"            ulong _j   = mul_hi((r0), 0x8888888888888889UL) >> 4; \\\n"
+"            int   _ray = (int)MOD30_BIT_CL[(uint)((r0) - _j * 30UL)]; \\\n"
+"            if (_ray >= 0) { \\\n"
+"                ulong _pk = (_j << 3) | (ulong)_ray; \\\n"
+"                (l_act)++; \\\n"
+"                uint _lpos = atomic_add(&(wg_cnt), 1U); \\\n"
+"                if (_lpos < (uint)WG_HIT_CAP) { \\\n"
+"                    (wg_hits)[_lpos] = _pk; \\\n"
+"                } else { \\\n"
+"                    uint _gb = atomic_add((d_hit_cnt), 1U); \\\n"
+"                    if (_gb < (max_hits)) (d_hits)[_gb] = _pk; \\\n"
+"                } \\\n"
+"            } \\\n"
+"        } \\\n"
+"    } \\\n"
+"} while (0)\n"
+"\n"
+"#define EMIT_R0_MULTI_LOCAL(pk, r0, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act) do { \\\n"
+"    ulong _r = (r0); \\\n"
+"    if ((_r & 1UL) == 0UL) _r += (pk); \\\n"
+"    if (_r < (L_span)) { \\\n"
+"        ulong _p2 = (pk) << 1; \\\n"
+"        ulong _tmp[8]; \\\n"
+"        uint  _hits = 0U; \\\n"
+"        for (; _r < (L_span); _r += _p2) { \\\n"
+"            ulong _j   = mul_hi(_r, 0x8888888888888889UL) >> 4; \\\n"
+"            int   _ray = (int)MOD30_BIT_CL[(uint)(_r - _j * 30UL)]; \\\n"
+"            if (_ray >= 0) _tmp[_hits++] = (_j << 3) | (ulong)_ray; \\\n"
+"        } \\\n"
+"        if (_hits > 0U) { \\\n"
+"            (l_act) += (ulong)_hits; \\\n"
+"            uint _lpos = atomic_add(&(wg_cnt), _hits); \\\n"
+"            uint _take = (_lpos < (uint)WG_HIT_CAP) ? min(_hits, (uint)WG_HIT_CAP - _lpos) : 0U; \\\n"
+"            for (uint _k = 0U; _k < _take; _k++) (wg_hits)[_lpos + _k] = _tmp[_k]; \\\n"
+"            uint _rem = _hits - _take; \\\n"
+"            if (_rem > 0U) { \\\n"
+"                uint _gb = atomic_add((d_hit_cnt), _rem); \\\n"
+"                if (_gb + _rem <= (max_hits)) { \\\n"
+"                    for (uint _k = 0U; _k < _rem; _k++) (d_hits)[_gb + _k] = _tmp[_take + _k]; \\\n"
+"                } \\\n"
+"            } \\\n"
+"        } \\\n"
+"    } \\\n"
+"} while (0)\n"
+"\n"
+"__kernel void eval_rays_taylor_lin_r0_k(\n"
+"    __global const uint *d_sieve,\n"
+"    __global const TaylorSegGpu *d_taylor,\n"
+"    ulong tile_b0,\n"
+"    uint total_segs,\n"
+"    uint seg_base_idx,\n"
+"    ulong cur_x0_lo,\n"
+"    ulong L_span,\n"
+"    __global ulong *d_hits,\n"
+"    __global volatile uint *d_hit_cnt,\n"
+"    uint max_hits,\n"
+"    __global WgStatsGpu *d_wg_stats\n"
+") {\n"
+"    uint seg_id = (uint)get_group_id(0);\n"
+"    uint lid    = (uint)get_local_id(0);\n"
+"    __local ulong wg_hits[WG_HIT_CAP];\n"
+"    __local volatile uint wg_cnt;\n"
+"    __local uint wg_gbase;\n"
+"    if (lid == 0U) wg_cnt = 0U;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    ulong l_waves = 0UL, l_act = 0UL;\n"
+"    int valid_seg = (seg_id < total_segs) ? 1 : 0;\n"
+"    if (valid_seg) {\n"
+"        TaylorSegGpu ts = d_taylor[seg_base_idx + seg_id];\n"
+"        ulong seg_b   = tile_b0 + (ulong)seg_id * (ulong)SEG_BYTES;\n"
+"        ulong seg_x0  = seg_b * 30UL;\n"
+"        ulong p_mid   = seg_x0 + 15UL * (ulong)SEG_BYTES;\n"
+"        __global const uint *src = d_sieve + (size_t)seg_id * (size_t)SEG_WORDS;\n"
+"        for (uint w2 = lid; w2 < (SEG_WORDS >> 1); w2 += (uint)WG_SIZE) {\n"
+"            uint w_lo = src[w2 << 1];\n"
+"            uint w_hi = src[(w2 << 1) + 1U];\n"
+"            ulong base_x = seg_x0 + (ulong)w2 * 240UL;\n"
+"            while (w_lo != 0U) {\n"
+"                uint bit = (uint)ctz(w_lo);\n"
+"                w_lo &= (w_lo - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit];\n"
+"                l_waves++;\n"
+"                long d   = (long)(pk - p_mid);\n"
+"                long num = (long)ts.f_mid - d * (long)ts.S1;\n"
+"                ulong qk = (ulong)((long)ts.q_mid + (num >> 32));\n"
+"                long rk  = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_SINGLE_LOCAL((ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"            while (w_hi != 0U) {\n"
+"                uint bit = (uint)ctz(w_hi);\n"
+"                w_hi &= (w_hi - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit + 32U];\n"
+"                l_waves++;\n"
+"                long d   = (long)(pk - p_mid);\n"
+"                long num = (long)ts.f_mid - d * (long)ts.S1;\n"
+"                ulong qk = (ulong)((long)ts.q_mid + (num >> 32));\n"
+"                long rk  = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_SINGLE_LOCAL((ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    ulong l_slp = (l_waves << 3) - l_act;\n"
+"    FLUSH_AND_REDUCE_K3(lid, valid_seg, seg_base_idx, seg_id, wg_hits, wg_cnt, wg_gbase, d_hits, d_hit_cnt, max_hits, d_wg_stats, l_waves, l_act, l_slp);\n"
+"}\n"
+"\n"
+"__kernel void eval_rays_taylor_quad_r0_k(\n"
+"    __global const uint *d_sieve,\n"
+"    __global const TaylorSegGpu *d_taylor,\n"
+"    ulong tile_b0,\n"
+"    uint total_segs,\n"
+"    uint seg_base_idx,\n"
+"    ulong cur_x0_lo,\n"
+"    ulong L_span,\n"
+"    __global ulong *d_hits,\n"
+"    __global volatile uint *d_hit_cnt,\n"
+"    uint max_hits,\n"
+"    __global WgStatsGpu *d_wg_stats\n"
+") {\n"
+"    uint seg_id = (uint)get_group_id(0);\n"
+"    uint lid    = (uint)get_local_id(0);\n"
+"    __local ulong wg_hits[WG_HIT_CAP];\n"
+"    __local volatile uint wg_cnt;\n"
+"    __local uint wg_gbase;\n"
+"    if (lid == 0U) wg_cnt = 0U;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    ulong l_waves = 0UL, l_act = 0UL;\n"
+"    int valid_seg = (seg_id < total_segs) ? 1 : 0;\n"
+"    if (valid_seg) {\n"
+"        TaylorSegGpu ts = d_taylor[seg_base_idx + seg_id];\n"
+"        ulong seg_b   = tile_b0 + (ulong)seg_id * (ulong)SEG_BYTES;\n"
+"        ulong seg_x0  = seg_b * 30UL;\n"
+"        ulong p_mid   = seg_x0 + 15UL * (ulong)SEG_BYTES;\n"
+"        __global const uint *src = d_sieve + (size_t)seg_id * (size_t)SEG_WORDS;\n"
+"        for (uint w2 = lid; w2 < (SEG_WORDS >> 1); w2 += (uint)WG_SIZE) {\n"
+"            uint w_lo = src[w2 << 1];\n"
+"            uint w_hi = src[(w2 << 1) + 1U];\n"
+"            ulong base_x = seg_x0 + (ulong)w2 * 240UL;\n"
+"            while (w_lo != 0U) {\n"
+"                uint bit = (uint)ctz(w_lo);\n"
+"                w_lo &= (w_lo - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit];\n"
+"                l_waves++;\n"
+"                long d     = (long)(pk - p_mid);\n"
+"                ulong sq_d = (ulong)(d * d);\n"
+"                ulong quad = mul_hi(sq_d, ts.S2);\n"
+"                long num   = (long)ts.f_mid - d * (long)ts.S1 + (long)quad;\n"
+"                ulong qk   = (ulong)((long)ts.q_mid + (num >> 24));\n"
+"                long rk    = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_SINGLE_LOCAL((ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"            while (w_hi != 0U) {\n"
+"                uint bit = (uint)ctz(w_hi);\n"
+"                w_hi &= (w_hi - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit + 32U];\n"
+"                l_waves++;\n"
+"                long d     = (long)(pk - p_mid);\n"
+"                ulong sq_d = (ulong)(d * d);\n"
+"                ulong quad = mul_hi(sq_d, ts.S2);\n"
+"                long num   = (long)ts.f_mid - d * (long)ts.S1 + (long)quad;\n"
+"                ulong qk   = (ulong)((long)ts.q_mid + (num >> 24));\n"
+"                long rk    = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_SINGLE_LOCAL((ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    ulong l_slp = (l_waves << 3) - l_act;\n"
+"    FLUSH_AND_REDUCE_K3(lid, valid_seg, seg_base_idx, seg_id, wg_hits, wg_cnt, wg_gbase, d_hits, d_hit_cnt, max_hits, d_wg_stats, l_waves, l_act, l_slp);\n"
+"}\n"
+"\n"
+"__kernel void eval_rays_taylor_lin_r0m_k(\n"
+"    __global const uint *d_sieve,\n"
+"    __global const TaylorSegGpu *d_taylor,\n"
+"    ulong tile_b0,\n"
+"    uint total_segs,\n"
+"    uint seg_base_idx,\n"
+"    ulong cur_x0_lo,\n"
+"    ulong L_span,\n"
+"    __global ulong *d_hits,\n"
+"    __global volatile uint *d_hit_cnt,\n"
+"    uint max_hits,\n"
+"    __global WgStatsGpu *d_wg_stats\n"
+") {\n"
+"    uint seg_id = (uint)get_group_id(0);\n"
+"    uint lid    = (uint)get_local_id(0);\n"
+"    __local ulong wg_hits[WG_HIT_CAP];\n"
+"    __local volatile uint wg_cnt;\n"
+"    __local uint wg_gbase;\n"
+"    if (lid == 0U) wg_cnt = 0U;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    ulong l_waves = 0UL, l_act = 0UL;\n"
+"    int valid_seg = (seg_id < total_segs) ? 1 : 0;\n"
+"    if (valid_seg) {\n"
+"        TaylorSegGpu ts = d_taylor[seg_base_idx + seg_id];\n"
+"        ulong seg_b   = tile_b0 + (ulong)seg_id * (ulong)SEG_BYTES;\n"
+"        ulong seg_x0  = seg_b * 30UL;\n"
+"        ulong p_mid   = seg_x0 + 15UL * (ulong)SEG_BYTES;\n"
+"        __global const uint *src = d_sieve + (size_t)seg_id * (size_t)SEG_WORDS;\n"
+"        for (uint w2 = lid; w2 < (SEG_WORDS >> 1); w2 += (uint)WG_SIZE) {\n"
+"            uint w_lo = src[w2 << 1];\n"
+"            uint w_hi = src[(w2 << 1) + 1U];\n"
+"            ulong base_x = seg_x0 + (ulong)w2 * 240UL;\n"
+"            while (w_lo != 0U) {\n"
+"                uint bit = (uint)ctz(w_lo);\n"
+"                w_lo &= (w_lo - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit];\n"
+"                l_waves++;\n"
+"                long d   = (long)(pk - p_mid);\n"
+"                long num = (long)ts.f_mid - d * (long)ts.S1;\n"
+"                ulong qk = (ulong)((long)ts.q_mid + (num >> 32));\n"
+"                long rk  = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_MULTI_LOCAL(pk, (ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"            while (w_hi != 0U) {\n"
+"                uint bit = (uint)ctz(w_hi);\n"
+"                w_hi &= (w_hi - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit + 32U];\n"
+"                l_waves++;\n"
+"                long d   = (long)(pk - p_mid);\n"
+"                long num = (long)ts.f_mid - d * (long)ts.S1;\n"
+"                ulong qk = (ulong)((long)ts.q_mid + (num >> 32));\n"
+"                long rk  = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_MULTI_LOCAL(pk, (ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    ulong l_slp = (l_waves << 3) - l_act;\n"
+"    FLUSH_AND_REDUCE_K3(lid, valid_seg, seg_base_idx, seg_id, wg_hits, wg_cnt, wg_gbase, d_hits, d_hit_cnt, max_hits, d_wg_stats, l_waves, l_act, l_slp);\n"
+"}\n"
+"\n"
+"__kernel void eval_rays_taylor_quad_r0m_k(\n"
+"    __global const uint *d_sieve,\n"
+"    __global const TaylorSegGpu *d_taylor,\n"
+"    ulong tile_b0,\n"
+"    uint total_segs,\n"
+"    uint seg_base_idx,\n"
+"    ulong cur_x0_lo,\n"
+"    ulong L_span,\n"
+"    __global ulong *d_hits,\n"
+"    __global volatile uint *d_hit_cnt,\n"
+"    uint max_hits,\n"
+"    __global WgStatsGpu *d_wg_stats\n"
+") {\n"
+"    uint seg_id = (uint)get_group_id(0);\n"
+"    uint lid    = (uint)get_local_id(0);\n"
+"    __local ulong wg_hits[WG_HIT_CAP];\n"
+"    __local volatile uint wg_cnt;\n"
+"    __local uint wg_gbase;\n"
+"    if (lid == 0U) wg_cnt = 0U;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    ulong l_waves = 0UL, l_act = 0UL;\n"
+"    int valid_seg = (seg_id < total_segs) ? 1 : 0;\n"
+"    if (valid_seg) {\n"
+"        TaylorSegGpu ts = d_taylor[seg_base_idx + seg_id];\n"
+"        ulong seg_b   = tile_b0 + (ulong)seg_id * (ulong)SEG_BYTES;\n"
+"        ulong seg_x0  = seg_b * 30UL;\n"
+"        ulong p_mid   = seg_x0 + 15UL * (ulong)SEG_BYTES;\n"
+"        __global const uint *src = d_sieve + (size_t)seg_id * (size_t)SEG_WORDS;\n"
+"        for (uint w2 = lid; w2 < (SEG_WORDS >> 1); w2 += (uint)WG_SIZE) {\n"
+"            uint w_lo = src[w2 << 1];\n"
+"            uint w_hi = src[(w2 << 1) + 1U];\n"
+"            ulong base_x = seg_x0 + (ulong)w2 * 240UL;\n"
+"            while (w_lo != 0U) {\n"
+"                uint bit = (uint)ctz(w_lo);\n"
+"                w_lo &= (w_lo - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit];\n"
+"                l_waves++;\n"
+"                long d     = (long)(pk - p_mid);\n"
+"                ulong sq_d = (ulong)(d * d);\n"
+"                ulong quad = mul_hi(sq_d, ts.S2);\n"
+"                long num   = (long)ts.f_mid - d * (long)ts.S1 + (long)quad;\n"
+"                ulong qk   = (ulong)((long)ts.q_mid + (num >> 24));\n"
+"                long rk    = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_MULTI_LOCAL(pk, (ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"            while (w_hi != 0U) {\n"
+"                uint bit = (uint)ctz(w_hi);\n"
+"                w_hi &= (w_hi - 1U);\n"
+"                ulong pk = base_x + (ulong)BIT64_OFF30[bit + 32U];\n"
+"                l_waves++;\n"
+"                long d     = (long)(pk - p_mid);\n"
+"                ulong sq_d = (ulong)(d * d);\n"
+"                ulong quad = mul_hi(sq_d, ts.S2);\n"
+"                long num   = (long)ts.f_mid - d * (long)ts.S1 + (long)quad;\n"
+"                ulong qk   = (ulong)((long)ts.q_mid + (num >> 24));\n"
+"                long rk    = (long)(qk * pk - cur_x0_lo);\n"
+"                if (rk <= 0L) rk += (long)pk;\n"
+"                else if ((ulong)rk > pk) rk -= (long)pk;\n"
+"                EMIT_R0_MULTI_LOCAL(pk, (ulong)rk, L_span, wg_hits, wg_cnt, d_hits, d_hit_cnt, max_hits, l_act);\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    ulong l_slp = (l_waves << 3) - l_act;\n"
+"    FLUSH_AND_REDUCE_K3(lid, valid_seg, seg_base_idx, seg_id, wg_hits, wg_cnt, wg_gbase, d_hits, d_hit_cnt, max_hits, d_wg_stats, l_waves, l_act, l_slp);\n"
 "}\n";
 
 /* ============================================================================
@@ -933,6 +1256,10 @@ typedef struct {
     cl_kernel        k2_large;
     cl_kernel        k3_lin;
     cl_kernel        k3_quad;
+    cl_kernel        k3_lin_r0;
+    cl_kernel        k3_quad_r0;
+    cl_kernel        k3_lin_r0m;
+    cl_kernel        k3_quad_r0m;
 
     char             info_str[256];
     uint32_t         vendor_id;
@@ -1246,36 +1573,54 @@ static int init_gpu_context_locked(void) {
             break;
         }
 
-        cl_kernel k1  = g_cl.clCreateKernel(prog, "sieve_small_local_k", &err);
-        cl_kernel k2  = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "sieve_large_l2_ra16_k", &err) : NULL;
-        cl_kernel k3l = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_lin_k", &err) : NULL;
-        cl_kernel k3q = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_quad_k", &err) : NULL;
+        cl_kernel k1    = g_cl.clCreateKernel(prog, "sieve_small_local_k", &err);
+        cl_kernel k2    = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "sieve_large_l2_ra16_k", &err) : NULL;
+        cl_kernel k3l   = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_lin_k", &err) : NULL;
+        cl_kernel k3q   = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_quad_k", &err) : NULL;
+        cl_kernel k3lr0 = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_lin_r0_k", &err) : NULL;
+        cl_kernel k3qr0 = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_quad_r0_k", &err) : NULL;
+        cl_kernel k3lrm = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_lin_r0m_k", &err) : NULL;
+        cl_kernel k3qrm = (err == CL_SUCCESS) ? g_cl.clCreateKernel(prog, "eval_rays_taylor_quad_r0m_k", &err) : NULL;
 
-        if (!k1 || !k2 || !k3l || !k3q || err != CL_SUCCESS) {
-            if (k1)  g_cl.clReleaseKernel(k1);
-            if (k2)  g_cl.clReleaseKernel(k2);
-            if (k3l) g_cl.clReleaseKernel(k3l);
-            if (k3q) g_cl.clReleaseKernel(k3q);
+        if (!k1 || !k2 || !k3l || !k3q || !k3lr0 || !k3qr0 || !k3lrm || !k3qrm || err != CL_SUCCESS) {
+            if (k1)    g_cl.clReleaseKernel(k1);
+            if (k2)    g_cl.clReleaseKernel(k2);
+            if (k3l)   g_cl.clReleaseKernel(k3l);
+            if (k3q)   g_cl.clReleaseKernel(k3q);
+            if (k3lr0) g_cl.clReleaseKernel(k3lr0);
+            if (k3qr0) g_cl.clReleaseKernel(k3qr0);
+            if (k3lrm) g_cl.clReleaseKernel(k3lrm);
+            if (k3qrm) g_cl.clReleaseKernel(k3qrm);
             g_cl.clReleaseProgram(prog);
             break;
         }
 
-        size_t m1 = query_kernel_max_wg(k1, best_dev);
-        size_t m2 = query_kernel_max_wg(k2, best_dev);
-        size_t m3 = query_kernel_max_wg(k3l, best_dev);
-        size_t m4 = query_kernel_max_wg(k3q, best_dev);
-        size_t min_k_wg = m1;
-        if (m2 < min_k_wg) min_k_wg = m2;
-        if (m3 < min_k_wg) min_k_wg = m3;
-        if (m4 < min_k_wg) min_k_wg = m4;
+        size_t m_arr[8] = {
+            query_kernel_max_wg(k1, best_dev),
+            query_kernel_max_wg(k2, best_dev),
+            query_kernel_max_wg(k3l, best_dev),
+            query_kernel_max_wg(k3q, best_dev),
+            query_kernel_max_wg(k3lr0, best_dev),
+            query_kernel_max_wg(k3qr0, best_dev),
+            query_kernel_max_wg(k3lrm, best_dev),
+            query_kernel_max_wg(k3qrm, best_dev)
+        };
+        size_t min_k_wg = m_arr[0];
+        for (int ki = 1; ki < 8; ki++) {
+            if (m_arr[ki] < min_k_wg) min_k_wg = m_arr[ki];
+        }
 
         if ((size_t)wg_cand <= min_k_wg) {
-            g_ctx.program  = prog;
-            g_ctx.k1_small = k1;
-            g_ctx.k2_large = k2;
-            g_ctx.k3_lin   = k3l;
-            g_ctx.k3_quad  = k3q;
-            g_ctx.wg_size  = wg_cand;
+            g_ctx.program     = prog;
+            g_ctx.k1_small    = k1;
+            g_ctx.k2_large    = k2;
+            g_ctx.k3_lin      = k3l;
+            g_ctx.k3_quad     = k3q;
+            g_ctx.k3_lin_r0   = k3lr0;
+            g_ctx.k3_quad_r0  = k3qr0;
+            g_ctx.k3_lin_r0m  = k3lrm;
+            g_ctx.k3_quad_r0m = k3qrm;
+            g_ctx.wg_size     = wg_cand;
             break;
         }
 
@@ -1283,6 +1628,10 @@ static int init_gpu_context_locked(void) {
         g_cl.clReleaseKernel(k2);
         g_cl.clReleaseKernel(k3l);
         g_cl.clReleaseKernel(k3q);
+        g_cl.clReleaseKernel(k3lr0);
+        g_cl.clReleaseKernel(k3qr0);
+        g_cl.clReleaseKernel(k3lrm);
+        g_cl.clReleaseKernel(k3qrm);
         g_cl.clReleaseProgram(prog);
         if (wg_cand == 64U) break;
         wg_cand >>= 1;
@@ -1319,7 +1668,7 @@ static int init_gpu_context_locked(void) {
     const char *cu_label = (vid == 0x10DE) ? "SM" : ((vid == 0x8086) ? "EU" : "CU");
     snprintf(
         g_ctx.info_str, sizeof(g_ctx.info_str),
-        "%s (%u %s, %u MHz, %.2f GB VRAM, WG=%u, L2=%ux%uK, RA16)",
+        "%s (%u %s, %u MHz, %.2f GB VRAM, WG=%u, L2=%ux%uK, RA16+R0)",
         dname, cu, cu_label, mhz, (double)vram / (1024.0 * 1024.0 * 1024.0),
         g_ctx.wg_size, g_ctx.tile_segs, g_ctx.seg_bytes >> 10
     );
@@ -1665,20 +2014,61 @@ static int64_t gpu_tail_execute_core(
     double plo_2        = plo_d * plo_d;
     double plo_3        = plo_2 * plo_d;
     double plo_4        = plo_2 * plo_2;
-    double lin_err      = b_dbl * half_w * half_w / plo_3;
-    double quad_err     = b_dbl * half_w * half_w * half_w / plo_4;
-    double s2_ratio     = b_dbl * 16777216.0 / plo_3;
-    double ds1_lin_max  = half_w * b_dbl * 4294967296.0 / plo_2;
-    double ds1_quad_max = half_w * b_dbl * 16777216.0 / plo_2;
 
+    /* Проверяем возможность быстрого режима R0 < L по X0 = 30 * cur_b:
+     *   - k3_mode 1/2: одиночное попадание R0 < L_span (p_lo > 30*bl)
+     *   - k3_mode 3/4: мульти-хит R0 с шагом 2*p по нечётным (5*bl <= p_lo <= 30*bl)
+     *   - k3_mode 0  : классический 8-лучевой резерв по B */
+    int use_r0 = 0;
+    int r0_multi = 0;
     int use_quad = 0;
-    if (lin_err < 0.35 && ds1_lin_max < 1e18) {
-        use_quad = 0;
-    } else if (quad_err < 0.35 && s2_ratio < 0.90 && ds1_quad_max < 1e18) {
-        use_quad = 1;
-    } else {
-        unlock_ctx();
-        return -50;
+    u128 cur_x0 = (u128)0;
+    uint64_t cur_x0_lo = 0ULL;
+    uint64_t L_span = 0ULL;
+
+    if (cur_b_hi < (1ULL << 58) && bl <= (UINT64_MAX / 30ULL)) {
+        cur_x0    = cur_b * (u128)30ULL;
+        cur_x0_lo = (uint64_t)cur_x0;
+        L_span    = bl * 30ULL;
+        double x0_dbl = b_dbl * 30.0;
+        int x0_q_ok   = (x0_dbl / plo_d < 1.8e19) ? 1 : 0;
+        int x0_sh32   = (cur_x0 < ((u128)1ULL << 96)) ? 1 : 0;
+        int x0_sh24   = (cur_x0 < ((u128)1ULL << 104)) ? 1 : 0;
+        int r0_geo_ok = (p_lo > L_span) ? 1 : ((p_lo >= bl * 5ULL) ? 2 : 0);
+
+        if (x0_q_ok && r0_geo_ok > 0) {
+            double lin_err_x  = x0_dbl * half_w * half_w / plo_3;
+            double quad_err_x = x0_dbl * half_w * half_w * half_w / plo_4;
+            double s2_rat_x   = x0_dbl * 16777216.0 / plo_3;
+            double ds1_lin_x  = half_w * x0_dbl * 4294967296.0 / plo_2;
+            double ds1_quad_x = half_w * x0_dbl * 16777216.0 / plo_2;
+            if (x0_sh32 && lin_err_x < 0.35 && ds1_lin_x < 1e18) {
+                use_r0   = 1;
+                use_quad = 0;
+                r0_multi = (r0_geo_ok == 2) ? 1 : 0;
+            } else if (x0_sh24 && quad_err_x < 0.35 && s2_rat_x < 0.90 && ds1_quad_x < 1e18) {
+                use_r0   = 1;
+                use_quad = 1;
+                r0_multi = (r0_geo_ok == 2) ? 1 : 0;
+            }
+        }
+    }
+
+    if (!use_r0) {
+        double lin_err      = b_dbl * half_w * half_w / plo_3;
+        double quad_err     = b_dbl * half_w * half_w * half_w / plo_4;
+        double s2_ratio     = b_dbl * 16777216.0 / plo_3;
+        double ds1_lin_max  = half_w * b_dbl * 4294967296.0 / plo_2;
+        double ds1_quad_max = half_w * b_dbl * 16777216.0 / plo_2;
+
+        if (lin_err < 0.35 && ds1_lin_max < 1e18) {
+            use_quad = 0;
+        } else if (quad_err < 0.35 && s2_ratio < 0.90 && ds1_quad_max < 1e18) {
+            use_quad = 1;
+        } else {
+            unlock_ctx();
+            return -50;
+        }
     }
 
     uint64_t root_max = (uint64_t)sqrt((double)p_hi);
@@ -1731,9 +2121,18 @@ static int64_t gpu_tail_execute_core(
     uint64_t batch_step  = (uint64_t)max_segs_batch * (uint64_t)seg_bytes;
     uint64_t num_batches = (total_tb + batch_step - 1ULL) / batch_step;
 
-    cl_kernel k3_active = use_quad ? g_ctx.k3_quad : g_ctx.k3_lin;
-    const u128 B_SH32   = cur_b << 32;
-    const u128 B_SH24   = cur_b << 24;
+    cl_kernel k3_active;
+    if (use_r0) {
+        if (!r0_multi) k3_active = use_quad ? g_ctx.k3_quad_r0  : g_ctx.k3_lin_r0;
+        else           k3_active = use_quad ? g_ctx.k3_quad_r0m : g_ctx.k3_lin_r0m;
+    } else {
+        k3_active = use_quad ? g_ctx.k3_quad : g_ctx.k3_lin;
+    }
+    const u128 T_BASE   = use_r0 ? cur_x0 : cur_b;
+    const u128 T_SH32   = use_quad ? (u128)0 : (T_BASE << 32);
+    const u128 T_SH24   = use_quad ? (T_BASE << 24) : (u128)0;
+    uint64_t k3_arg_lo  = use_r0 ? cur_x0_lo : cur_b_lo;
+    uint64_t k3_arg_len = use_r0 ? L_span : bl;
 
     uint64_t tot_waves = 0ULL, tot_act = 0ULL, tot_sleep = 0ULL;
     double acc_k1 = 0.0, acc_k2 = 0.0, acc_k3 = 0.0;
@@ -1769,8 +2168,8 @@ static int64_t gpu_tail_execute_core(
 
     g_cl.clSetKernelArg(k3_active, 0, sizeof(cl_mem), &g_ctx.d_sieve);
     g_cl.clSetKernelArg(k3_active, 1, sizeof(cl_mem), &g_ctx.d_taylor);
-    g_cl.clSetKernelArg(k3_active, 5, sizeof(cl_ulong), &cur_b_lo);
-    g_cl.clSetKernelArg(k3_active, 6, sizeof(cl_ulong), &bl);
+    g_cl.clSetKernelArg(k3_active, 5, sizeof(cl_ulong), &k3_arg_lo);
+    g_cl.clSetKernelArg(k3_active, 6, sizeof(cl_ulong), &k3_arg_len);
     g_cl.clSetKernelArg(k3_active, 7, sizeof(cl_mem), &g_ctx.d_hits);
     g_cl.clSetKernelArg(k3_active, 8, sizeof(cl_mem), &g_ctx.d_hit_cnt);
     g_cl.clSetKernelArg(k3_active, 9, sizeof(cl_uint), &gpu_max_hits);
@@ -1795,18 +2194,18 @@ static int64_t gpu_tail_execute_core(
             u128 pm128     = (u128)p_mid;
             u128 pm2       = pm128 * pm128;
 
-            u128 q_mid = cur_b / pm128;
-            u128 r_mid = cur_b - q_mid * pm128;
-            h_taylor[s].q_mid = (uint64_t)q_mid;
+            u128 q_mid = T_BASE / pm128;
+            u128 r_mid = T_BASE - q_mid * pm128;
+            h_taylor[s].q_mid = (uint64_t)q_mid + (use_r0 ? 1ULL : 0ULL);
 
             if (!use_quad) {
                 h_taylor[s].f_mid = (uint64_t)((r_mid << 32) / pm128);
-                h_taylor[s].S1    = (uint64_t)(B_SH32 / pm2);
+                h_taylor[s].S1    = (uint64_t)(T_SH32 / pm2);
                 h_taylor[s].S2    = 0ULL;
             } else {
                 h_taylor[s].f_mid = (uint64_t)((r_mid << 24) / pm128);
-                h_taylor[s].S1    = (uint64_t)(B_SH24 / pm2);
-                h_taylor[s].S2    = compute_taylor_s2_sh24(cur_b, p_mid);
+                h_taylor[s].S1    = (uint64_t)(T_SH24 / pm2);
+                h_taylor[s].S2    = compute_taylor_s2_sh24(T_BASE, p_mid);
             }
         }
 

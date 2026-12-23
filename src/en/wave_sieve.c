@@ -143,7 +143,7 @@ static BOOL WINAPI wave_console_ctrl_handler(DWORD ctrl_type) {
         if (__atomic_load_n(&g_in_c_work, __ATOMIC_ACQUIRE) != 0) {
             if (__atomic_exchange_n(&g_cancel_requested, 1, __ATOMIC_SEQ_CST) == 0) {
                 if (g_gpu_request_cancel) g_gpu_request_cancel();
-                print_utf8_stderr_win("\n[Ctrl+C] Interrupt requested — stopping gracefully and cleaning up...\n");
+                print_utf8_stderr_win("\n[Ctrl+C] Получен запрос прерывания — корректная остановка и очистка...\n");
             }
             return TRUE;
         }
@@ -457,6 +457,123 @@ static inline void hit_ring_flush(HitPrefetchRing *r, uint8_t *win_bits) {
     }
 }
 
+/* ============================================================================
+ * ОБЩИЕ CRT-ШАБЛОНЫ МАЛЫХ ПРОСТЫХ 7..67 И БЫСТРЫЙ 2-ШАГОВЫЙ ОСТАТОК MOD128
+ * ============================================================================ */
+#define SUPER_CRT_M0 17017U   /* 7*11*13*17 */
+#define SUPER_CRT_M1 12673U   /* 19*23*29   */
+#define SUPER_CRT_M2 47027U   /* 31*37*41   */
+#define SUPER_CRT_M3 107113U  /* 43*47*53   */
+#define SUPER_CRT_M4 241133U  /* 59*61*67   */
+
+static uint8_t *build_super_crt_tpl(uint32_t mod_len, const uint32_t *ps, int n_p) {
+    uint8_t *tpl = (uint8_t *)malloc((size_t)mod_len);
+    if (!tpl) return NULL;
+    memset(tpl, 0xFF, (size_t)mod_len);
+    for (int pi = 0; pi < n_p; pi++) {
+        uint64_t q    = (uint64_t)ps[pi];
+        uint64_t c30  = (uint64_t)C30_LUT[q % 30ULL];
+        uint64_t ninv = ((c30 * q - 1ULL) >> 1) * 0xEEEEEEEEEEEEEEEFULL;
+        uint64_t d2   = ninv << 1; if (d2 >= q) d2 -= q;
+        uint64_t d4   = d2 << 1;   if (d4 >= q) d4 -= q;
+        uint64_t d6   = d4 + d2;   if (d6 >= q) d6 -= q;
+        uint64_t j0 = ninv;
+        uint64_t j1 = j0 + d6; if (j1 >= q) j1 -= q;
+        uint64_t j2 = j1 + d4; if (j2 >= q) j2 -= q;
+        uint64_t j3 = j2 + d2; if (j3 >= q) j3 -= q;
+        uint64_t j4 = j3 + d4; if (j4 >= q) j4 -= q;
+        uint64_t j5 = j4 + d2; if (j5 >= q) j5 -= q;
+        uint64_t j6 = j5 + d4; if (j6 >= q) j6 -= q;
+        uint64_t j7 = j6 + d6; if (j7 >= q) j7 -= q;
+        for (uint64_t j = j0; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x01U;
+        for (uint64_t j = j1; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x02U;
+        for (uint64_t j = j2; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x04U;
+        for (uint64_t j = j3; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x08U;
+        for (uint64_t j = j4; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x10U;
+        for (uint64_t j = j5; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x20U;
+        for (uint64_t j = j6; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x40U;
+        for (uint64_t j = j7; j < (uint64_t)mod_len; j += q) tpl[j] &= (uint8_t)~0x80U;
+    }
+    return tpl;
+}
+
+/* Быстрый точный 2-шаговый остаток (hi:lo) % p через double (в 1.46x быстрее 128-битного divq) */
+static inline uint64_t mod128_u64_fast(uint64_t hi, uint64_t lo, double b_dbl, uint64_t p) {
+    if (__builtin_expect(hi == 0ULL, 0)) {
+        return lo % p;
+    }
+    if (__builtin_expect(b_dbl < 1e29 && b_dbl < (double)p * 1.8e19, 1)) {
+        double inv_p = 1.0 / (double)p;
+        uint64_t q1  = (uint64_t)(b_dbl * inv_p);
+        int64_t  r1  = (int64_t)(lo - q1 * p);
+        int64_t  q2  = (int64_t)((double)r1 * inv_p);
+        int64_t  r2  = r1 - q2 * (int64_t)p;
+        if (r2 < 0) r2 += (int64_t)p;
+        else if ((uint64_t)r2 >= p) r2 -= (int64_t)p;
+        if (r2 < 0) r2 += (int64_t)p;
+        else if ((uint64_t)r2 >= p) r2 -= (int64_t)p;
+        return (uint64_t)r2;
+    }
+    return mod128_u64_hw(hi, lo, p);
+}
+
+/* L1d-резидентный CRT-предфильтр 7..29 (29.7 КиБ, целиком в 32 КиБ L1d каждого ядра):
+ * отсекает 40.8% случайных промахов DRAM в L3-CPU без вытеснения L2-кэша */
+typedef struct {
+    int      enabled;
+    uint8_t *t0;
+    uint8_t *t1;
+    uint32_t m0;
+    uint32_t m1;
+} BlockCrtFilterL1;
+
+static void block_crt_l1_alloc(BlockCrtFilterL1 *crt) {
+    memset(crt, 0, sizeof(*crt));
+    static const uint32_t P0[4] = { 7U, 11U, 13U, 17U };
+    static const uint32_t P1[3] = { 19U, 23U, 29U };
+    crt->t0 = build_super_crt_tpl(SUPER_CRT_M0, P0, 4);
+    crt->t1 = build_super_crt_tpl(SUPER_CRT_M1, P1, 3);
+    if (!crt->t0 || !crt->t1) {
+        free(crt->t0); free(crt->t1);
+        memset(crt, 0, sizeof(*crt));
+    }
+}
+
+static void block_crt_l1_free(BlockCrtFilterL1 *crt) {
+    if (!crt) return;
+    free(crt->t0); free(crt->t1);
+    memset(crt, 0, sizeof(*crt));
+}
+
+static void block_crt_l1_set_block(BlockCrtFilterL1 *crt, uint64_t b_hi, uint64_t b_lo, uint64_t sm_max_p) {
+    if (!crt || !crt->t0 || !crt->t1 || sm_max_p < 29ULL || (b_hi == 0ULL && b_lo < 40ULL)) {
+        if (crt) crt->enabled = 0;
+        return;
+    }
+    crt->m0      = (uint32_t)mod128_u64_hw(b_hi, b_lo, (uint64_t)SUPER_CRT_M0);
+    crt->m1      = (uint32_t)mod128_u64_hw(b_hi, b_lo, (uint64_t)SUPER_CRT_M1);
+    crt->enabled = 1;
+}
+
+static inline int block_crt_l1_survives(const BlockCrtFilterL1 *crt, uint64_t j, uint8_t mask) {
+    if ((crt->t0[(crt->m0 + j) % (uint64_t)SUPER_CRT_M0] & mask) == 0U) return 0;
+    if ((crt->t1[(crt->m1 + j) % (uint64_t)SUPER_CRT_M1] & mask) == 0U) return 0;
+    return 1;
+}
+
+static inline void hit_ring_push_crt(
+    HitPrefetchRing *r,
+    uint8_t *win_bits,
+    const BlockCrtFilterL1 *crt,
+    uint64_t byte_idx,
+    uint8_t bit_mask
+) {
+    if (crt && crt->enabled && !block_crt_l1_survives(crt, byte_idx, bit_mask)) return;
+    hit_ring_push(r, win_bits, byte_idx, bit_mask);
+}
+
+
+
 static inline void clear_bit_atomic(uint8_t *win_bits, uint64_t idx) {
     uint8_t bit = (uint8_t)(1U << (idx & 7ULL));
     uint8_t *byte_ptr = &win_bits[idx >> 3];
@@ -564,6 +681,12 @@ typedef struct {
     uint32_t *d2;
     uint32_t *d4;
     uint32_t *d6;
+    uint8_t  *crt_t0;
+    uint8_t  *crt_t1;
+    uint8_t  *crt_t2;
+    uint64_t  idx_43;
+    uint64_t  idx_4x;
+    uint64_t  idx_2x;
     uint64_t  count;
     uint64_t  max_p;
 } SmallWavePoolMod30;
@@ -575,7 +698,43 @@ static void free_small_wave_pool_mod30(SmallWavePoolMod30 *pool) {
     free(pool->d2);
     free(pool->d4);
     free(pool->d6);
+    free(pool->crt_t0);
+    free(pool->crt_t1);
+    free(pool->crt_t2);
     memset(pool, 0, sizeof(SmallWavePoolMod30));
+}
+
+static void fill_l1_tile_crt3(
+    uint8_t *dst, uint32_t len,
+    const uint8_t *t0, uint32_t o0,
+    const uint8_t *t1, uint32_t o1,
+    const uint8_t *t2, uint32_t o2
+) {
+    uint32_t pos = 0U;
+    while (pos < len) {
+        uint32_t c  = len - pos;
+        uint32_t r0 = SUPER_CRT_M0 - o0; if (r0 < c) c = r0;
+        uint32_t r1 = SUPER_CRT_M1 - o1; if (r1 < c) c = r1;
+        uint32_t r2 = SUPER_CRT_M2 - o2; if (r2 < c) c = r2;
+        const uint8_t *p0 = t0 + o0;
+        const uint8_t *p1 = t1 + o1;
+        const uint8_t *p2 = t2 + o2;
+        uint8_t *d = dst + pos;
+        uint32_t i = 0U;
+        for (; i + 8U <= c; i += 8U) {
+            uint64_t v0, v1, v2;
+            memcpy(&v0, p0 + i, 8);
+            memcpy(&v1, p1 + i, 8);
+            memcpy(&v2, p2 + i, 8);
+            uint64_t v = v0 & v1 & v2;
+            memcpy(d + i, &v, 8);
+        }
+        for (; i < c; i++) d[i] = p0[i] & p1[i] & p2[i];
+        pos += c;
+        o0 += c; if (o0 == SUPER_CRT_M0) o0 = 0U;
+        o1 += c; if (o1 == SUPER_CRT_M1) o1 = 0U;
+        o2 += c; if (o2 == SUPER_CRT_M2) o2 = 0U;
+    }
 }
 
 static void build_small_wave_pool_mod30(uint64_t max_small_p, SmallWavePoolMod30 *pool) {
@@ -646,6 +805,26 @@ static void build_small_wave_pool_mod30(uint64_t max_small_p, SmallWavePoolMod30
     pool->d6        = arr_d6;
     pool->count     = n_small;
     pool->max_p     = max_small_p;
+
+    uint64_t i43 = 0ULL; while (i43 < n_small && arr_p[i43] <= 41U) i43++;
+    uint64_t i4x = i43;  while (i4x < n_small && arr_p[i4x] <= 16384U) i4x++;
+    uint64_t i2x = i4x;  while (i2x < n_small && arr_p[i2x] <= 196608U) i2x++;
+    pool->idx_43 = i43;
+    pool->idx_4x = i4x;
+    pool->idx_2x = i2x;
+
+    if (max_small_p >= 41ULL) {
+        static const uint32_t P0[4] = { 7U, 11U, 13U, 17U };
+        static const uint32_t P1[3] = { 19U, 23U, 29U };
+        static const uint32_t P2[3] = { 31U, 37U, 41U };
+        pool->crt_t0 = build_super_crt_tpl(SUPER_CRT_M0, P0, 4);
+        pool->crt_t1 = build_super_crt_tpl(SUPER_CRT_M1, P1, 3);
+        pool->crt_t2 = build_super_crt_tpl(SUPER_CRT_M2, P2, 3);
+        if (!pool->crt_t0 || !pool->crt_t1 || !pool->crt_t2) {
+            free(pool->crt_t0); free(pool->crt_t1); free(pool->crt_t2);
+            pool->crt_t0 = pool->crt_t1 = pool->crt_t2 = NULL;
+        }
+    }
 }
 
 static void sieve_small_waves_l2_tiled_mod30(
@@ -668,6 +847,137 @@ static void sieve_small_waves_l2_tiled_mod30(
     const uint64_t  n_small = pool->count;
 
     uint64_t num_tiles = (bl + L2_TILE_BYTES - 1ULL) / L2_TILE_BYTES;
+
+    /* Быстрый путь L1 для X >= 1.56*10^11: CRT-шаблоны 7..41 + перенос фаз без divq + разворот 4x/2x/1-2 */
+    if (pool->crt_t0 && pool->crt_t1 && pool->crt_t2 &&
+        (u128_hi(cur_b) != 0ULL || u128_lo(cur_b) >= 5200000000ULL)) {
+        const uint8_t *t0  = pool->crt_t0;
+        const uint8_t *t1  = pool->crt_t1;
+        const uint8_t *t2  = pool->crt_t2;
+        const uint64_t i43 = pool->idx_43;
+        const uint64_t i4x = pool->idx_4x;
+        const uint64_t i2x = pool->idx_2x;
+
+        int eff_t = (n_threads > 1 && num_tiles > 2ULL) ? n_threads : 1;
+        if ((uint64_t)eff_t > num_tiles) eff_t = (int)num_tiles;
+        uint64_t tiles_per_t = (num_tiles + (uint64_t)eff_t - 1ULL) / (uint64_t)eff_t;
+
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(eff_t) if(eff_t > 1)
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+#else
+            int tid = 0;
+#endif
+            uint64_t t_begin = (uint64_t)tid * tiles_per_t;
+            uint64_t t_end   = t_begin + tiles_per_t;
+            if (t_end > num_tiles) t_end = num_tiles;
+
+            if (t_begin < t_end) {
+                uint8_t  *local_tile = (uint8_t *)malloc((size_t)L2_TILE_BYTES);
+                uint32_t *sm_offs    = (uint32_t *)malloc((size_t)(n_small > 0ULL ? n_small * 8ULL : 8ULL) * sizeof(uint32_t));
+
+                if (local_tile && sm_offs) {
+                    u128 strip_b = u128_add(cur_b, u128_from_u64(t_begin * L2_TILE_BYTES));
+                    uint64_t sb_hi = u128_hi(strip_b);
+                    uint64_t sb_lo = u128_lo(strip_b);
+
+                    for (uint64_t i = i43; i < n_small; i++) {
+                        uint32_t p    = sm_p[i];
+                        uint32_t ninv = sm_inv[i];
+                        uint32_t d2   = sm_d2[i];
+                        uint32_t d4   = sm_d4[i];
+                        uint32_t d6   = sm_d6[i];
+                        uint32_t rb   = (uint32_t)mod128_u64_hw(sb_hi, sb_lo, (uint64_t)p);
+                        uint32_t u0   = (rb == 0U) ? 0U : (p - rb);
+                        uint32_t j0 = u0 + ninv; if (j0 >= p) j0 -= p;
+                        uint32_t j1 = j0 + d6;   if (j1 >= p) j1 -= p;
+                        uint32_t j2 = j1 + d4;   if (j2 >= p) j2 -= p;
+                        uint32_t j3 = j2 + d2;   if (j3 >= p) j3 -= p;
+                        uint32_t j4 = j3 + d4;   if (j4 >= p) j4 -= p;
+                        uint32_t j5 = j4 + d2;   if (j5 >= p) j5 -= p;
+                        uint32_t j6 = j5 + d4;   if (j6 >= p) j6 -= p;
+                        uint32_t j7 = j6 + d6;   if (j7 >= p) j7 -= p;
+                        uint32_t *st = &sm_offs[i << 3];
+                        st[0] = j0; st[1] = j1; st[2] = j2; st[3] = j3;
+                        st[4] = j4; st[5] = j5; st[6] = j6; st[7] = j7;
+                    }
+
+                    uint32_t o0 = (uint32_t)mod128_u64_hw(sb_hi, sb_lo, (uint64_t)SUPER_CRT_M0);
+                    uint32_t o1 = (uint32_t)mod128_u64_hw(sb_hi, sb_lo, (uint64_t)SUPER_CRT_M1);
+                    uint32_t o2 = (uint32_t)mod128_u64_hw(sb_hi, sb_lo, (uint64_t)SUPER_CRT_M2);
+
+                    for (uint64_t t_idx = t_begin; t_idx < t_end; t_idx++) {
+                        if (__builtin_expect((t_idx & 7ULL) == 0ULL && is_cancel_req(), 0)) break;
+                        uint64_t tile_start = t_idx * L2_TILE_BYTES;
+                        uint64_t tile_len   = bl - tile_start;
+                        if (tile_len > L2_TILE_BYTES) tile_len = L2_TILE_BYTES;
+                        uint32_t tlen32 = (uint32_t)tile_len;
+
+                        fill_l1_tile_crt3(local_tile, tlen32, t0, o0, t1, o1, t2, o2);
+                        o0 = (o0 + tlen32) % SUPER_CRT_M0;
+                        o1 = (o1 + tlen32) % SUPER_CRT_M1;
+                        o2 = (o2 + tlen32) % SUPER_CRT_M2;
+
+                        if (__builtin_expect(tlen32 == (uint32_t)L2_TILE_BYTES, 1)) {
+                            const uint32_t S = (uint32_t)L2_TILE_BYTES;
+                            for (uint64_t i = i43; i < i4x; i++) {
+                                uint32_t p    = sm_p[i];
+                                uint32_t p2   = p + p;
+                                uint32_t p3   = p2 + p;
+                                uint32_t p4   = p2 + p2;
+                                uint32_t lim4 = S - p3;
+                                uint32_t *st  = &sm_offs[i << 3];
+#define L1_U4(R, MASK) do {     uint32_t j = st[R];     while (j < lim4) {         local_tile[j]      &= (uint8_t)(MASK);         local_tile[j + p]  &= (uint8_t)(MASK);         local_tile[j + p2] &= (uint8_t)(MASK);         local_tile[j + p3] &= (uint8_t)(MASK);         j += p4;     }     while (j < S) { local_tile[j] &= (uint8_t)(MASK); j += p; }     st[R] = j - S; } while (0)
+                                L1_U4(0, ~0x01U); L1_U4(1, ~0x02U); L1_U4(2, ~0x04U); L1_U4(3, ~0x08U);
+                                L1_U4(4, ~0x10U); L1_U4(5, ~0x20U); L1_U4(6, ~0x40U); L1_U4(7, ~0x80U);
+#undef L1_U4
+                            }
+                            for (uint64_t i = i4x; i < i2x; i++) {
+                                uint32_t p    = sm_p[i];
+                                uint32_t p2   = p + p;
+                                uint32_t lim2 = S - p;
+                                uint32_t *st  = &sm_offs[i << 3];
+#define L1_U2(R, MASK) do {     uint32_t j = st[R];     while (j < lim2) {         local_tile[j]     &= (uint8_t)(MASK);         local_tile[j + p] &= (uint8_t)(MASK);         j += p2;     }     if (j < S) { local_tile[j] &= (uint8_t)(MASK); j += p; }     st[R] = j - S; } while (0)
+                                L1_U2(0, ~0x01U); L1_U2(1, ~0x02U); L1_U2(2, ~0x04U); L1_U2(3, ~0x08U);
+                                L1_U2(4, ~0x10U); L1_U2(5, ~0x20U); L1_U2(6, ~0x40U); L1_U2(7, ~0x80U);
+#undef L1_U2
+                            }
+                            for (uint64_t i = i2x; i < n_small; i++) {
+                                uint32_t p   = sm_p[i];
+                                uint32_t *st = &sm_offs[i << 3];
+#define L1_U12(R, MASK) do {     uint32_t j = st[R];     local_tile[j] &= (uint8_t)(MASK);     j += p;     if (j < S) { local_tile[j] &= (uint8_t)(MASK); j += p; }     st[R] = j - S; } while (0)
+                                L1_U12(0, ~0x01U); L1_U12(1, ~0x02U); L1_U12(2, ~0x04U); L1_U12(3, ~0x08U);
+                                L1_U12(4, ~0x10U); L1_U12(5, ~0x20U); L1_U12(6, ~0x40U); L1_U12(7, ~0x80U);
+#undef L1_U12
+                            }
+                        } else {
+                            for (uint64_t i = i43; i < n_small; i++) {
+                                uint32_t p   = sm_p[i];
+                                uint32_t *st = &sm_offs[i << 3];
+                                uint32_t j;
+                                j = st[0]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x01U; j += p; } st[0] = j - tlen32;
+                                j = st[1]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x02U; j += p; } st[1] = j - tlen32;
+                                j = st[2]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x04U; j += p; } st[2] = j - tlen32;
+                                j = st[3]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x08U; j += p; } st[3] = j - tlen32;
+                                j = st[4]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x10U; j += p; } st[4] = j - tlen32;
+                                j = st[5]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x20U; j += p; } st[5] = j - tlen32;
+                                j = st[6]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x40U; j += p; } st[6] = j - tlen32;
+                                j = st[7]; while (j < tlen32) { local_tile[j] &= (uint8_t)~0x80U; j += p; } st[7] = j - tlen32;
+                            }
+                        }
+
+                        memcpy(win_bits + tile_start, local_tile, (size_t)tile_len);
+                    }
+                }
+                free(local_tile);
+                free(sm_offs);
+            }
+        }
+        return;
+    }
 
 #ifdef _OPENMP
     #pragma omp parallel num_threads(n_threads) if(n_threads > 1 && num_tiles > 2)
@@ -795,7 +1105,7 @@ static void sieve_small_waves_l2_tiled_mod30(
 #define MED_RING_MASK        (MED_RING_SIZE - 1U)
 #define MED_RING_MAX_P       100000000ULL                  /* Порог ступени 2а (512 корзин в L2 DTLB) */
 #define MED_MAX_P            350000000ULL                 /* Порог ступени 2б (10^9, весь том 1e18) */
-#define MED_BATCH_PRIMES     600000ULL
+#define MED_BATCH_PRIMES     1200000ULL
 #define BUCKET_BLOCK_CAP     510U
 
 #define MED_HI_MACRO_SHIFT   25U                           /* 32 МиБ (2^25 байт) на макро-полосу */
@@ -807,6 +1117,8 @@ static void sieve_small_waves_l2_tiled_mod30(
 
 typedef struct {
     uint32_t *primes;
+    uint8_t  *crt_t0;
+    uint8_t  *crt_t1;
     uint64_t  count;
     uint64_t  min_p_excl;
     uint64_t  max_p;
@@ -891,6 +1203,8 @@ static inline void bucket_ring_push(
 static void free_medium_wave_pool_mod30(MediumWavePoolMod30 *pool) {
     if (!pool) return;
     free(pool->primes);
+    free(pool->crt_t0);
+    free(pool->crt_t1);
     memset(pool, 0, sizeof(MediumWavePoolMod30));
 }
 
@@ -1039,6 +1353,16 @@ static void build_medium_wave_pool_mod30(
     pool->count      = total_cnt;
     pool->min_p_excl = min_p_excl;
     pool->max_p      = max_med_p;
+    {
+        static const uint32_t P0[4] = { 7U, 11U, 13U, 17U };
+        static const uint32_t P1[3] = { 19U, 23U, 29U };
+        pool->crt_t0 = build_super_crt_tpl(SUPER_CRT_M0, P0, 4);
+        pool->crt_t1 = build_super_crt_tpl(SUPER_CRT_M1, P1, 3);
+        if (!pool->crt_t0 || !pool->crt_t1) {
+            free(pool->crt_t0); free(pool->crt_t1);
+            pool->crt_t0 = pool->crt_t1 = NULL;
+        }
+    }
 }
 
 static inline void flush_med_hi_macro(
@@ -1186,6 +1510,7 @@ static void sieve_medium_waves_bucket_mod30(
                     u128 sub_b = u128_add(cur_b, u128_from_u64(sub_start));
                     uint64_t s_hi = u128_hi(sub_b);
                     uint64_t s_lo = u128_lo(sub_b);
+                    double   s_dbl = (double)s_hi * 18446744073709551616.0 + (double)s_lo;
                     uint64_t sub_p_safe = need_p2_guard_2a ? compute_p_safe_mod30(sub_b) : strip_p_safe;
 
                     for (uint64_t batch_start = 0ULL; batch_start < n_low; batch_start += MED_BATCH_PRIMES) {
@@ -1247,7 +1572,7 @@ static void sieve_medium_waves_bucket_mod30(
                                 continue;
                             }
 
-                            uint64_t rem = mod128_u64_hw(s_hi, s_lo, p);
+                            uint64_t rem = mod128_u64_fast(s_hi, s_lo, s_dbl, p);
                             uint64_t u0  = (rem == 0ULL) ? 0ULL : (p - rem);
 
                             uint64_t c30       = (uint64_t)C30_LUT[p % 30ULL];
@@ -1344,7 +1669,13 @@ static void sieve_medium_waves_bucket_mod30(
                         u128 sub_b = u128_add(cur_b, u128_from_u64(sub_start));
                         uint64_t sub_hi = u128_hi(sub_b);
                         uint64_t sub_lo = u128_lo(sub_b);
+                        double   sub_dbl = (double)sub_hi * 18446744073709551616.0 + (double)sub_lo;
                         uint64_t sub_p_safe = compute_p_safe_mod30(sub_b);
+                        int use_med_crt = (pool->crt_t0 != NULL && pool->crt_t1 != NULL && (sub_hi != 0ULL || sub_lo >= 200ULL)) ? 1 : 0;
+                        const uint8_t *mc_t0 = pool->crt_t0;
+                        const uint8_t *mc_t1 = pool->crt_t1;
+                        uint32_t mc_m0 = use_med_crt ? (uint32_t)mod128_u64_hw(sub_hi, sub_lo, (uint64_t)SUPER_CRT_M0) : 0U;
+                        uint32_t mc_m1 = use_med_crt ? (uint32_t)mod128_u64_hw(sub_hi, sub_lo, (uint64_t)SUPER_CRT_M1) : 0U;
 
                         for (uint64_t idx = n_low; idx < n_med; idx++) {
                             if (__builtin_expect((idx & 4095ULL) == 0ULL && is_cancel_req(), 0)) break;
@@ -1390,7 +1721,7 @@ static void sieve_medium_waves_bucket_mod30(
                                 continue;
                             }
 
-                            uint64_t rem = mod128_u64_hw(sub_hi, sub_lo, p);
+                            uint64_t rem = mod128_u64_fast(sub_hi, sub_lo, sub_dbl, p);
                             uint64_t u0  = (rem == 0ULL) ? 0ULL : (p - rem);
 
                             uint64_t c30       = (uint64_t)C30_LUT[p % 30ULL];
@@ -1412,14 +1743,27 @@ static void sieve_medium_waves_bucket_mod30(
                             uint64_t j6 = (sym >= j1) ? (sym - j1) : (p + sym - j1);
                             uint64_t j7 = (sym >= j0) ? (sym - j0) : (p + sym - j0);
 
-                            for (uint64_t j = j0; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 0U);
-                            for (uint64_t j = j1; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 1U);
-                            for (uint64_t j = j2; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 2U);
-                            for (uint64_t j = j3; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 3U);
-                            for (uint64_t j = j4; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 4U);
-                            for (uint64_t j = j5; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 5U);
-                            for (uint64_t j = j6; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 6U);
-                            for (uint64_t j = j7; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 7U);
+                            if (__builtin_expect(use_med_crt, 1)) {
+#define MED_PUSH_CRT(J0, R, MASK) do {     for (uint64_t j = (J0); j < sub_len; j += p) {         if ((mc_t0[(mc_m0 + j) % (uint64_t)SUPER_CRT_M0] & (MASK)) &&             (mc_t1[(mc_m1 + j) % (uint64_t)SUPER_CRT_M1] & (MASK))) {             push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, (R));         }     } } while (0)
+                                MED_PUSH_CRT(j0, 0U, 0x01U);
+                                MED_PUSH_CRT(j1, 1U, 0x02U);
+                                MED_PUSH_CRT(j2, 2U, 0x04U);
+                                MED_PUSH_CRT(j3, 3U, 0x08U);
+                                MED_PUSH_CRT(j4, 4U, 0x10U);
+                                MED_PUSH_CRT(j5, 5U, 0x20U);
+                                MED_PUSH_CRT(j6, 6U, 0x40U);
+                                MED_PUSH_CRT(j7, 7U, 0x80U);
+#undef MED_PUSH_CRT
+                            } else {
+                                for (uint64_t j = j0; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 0U);
+                                for (uint64_t j = j1; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 1U);
+                                for (uint64_t j = j2; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 2U);
+                                for (uint64_t j = j3; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 3U);
+                                for (uint64_t j = j4; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 4U);
+                                for (uint64_t j = j5; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 5U);
+                                for (uint64_t j = j6; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 6U);
+                                for (uint64_t j = j7; j < sub_len; j += p) push_med_hi_hit(sub_dst, mbufs, mcnts, sorted, j, 7U);
+                            }
                         }
 
                         if (!is_cancel_req()) {
@@ -2884,6 +3228,313 @@ static const int8_t MOD30_TO_BIT[30] = {
     -1, -1, -1,  6, -1, -1, -1, -1, -1,  7
 };
 
+/* ============================================================================
+ * v5.6: УСКОРЕНИЕ R0 < L + КУСОЧНЫЙ ТЕЙЛОР ПО X0 = 30*B (БЕЗ ДЕЛЕНИЙ И 8 ЛУЧЕЙ)
+ * Для p > L = 30*bl на отрезке [X0, X0 + L) не более 1 кратного p.
+ * Сдвинутое частное q_mid_p1 = floor(X0 / p_mid) + 1 даёт r0 = qk*pk - X0 in [1, pk];
+ * попадание происходит тогда и только тогда, когда r0 < L и (r0 % 30) взаимно просто с 30.
+ * ============================================================================ */
+#if defined(__SIZEOF_INT128__) && !defined(FORCE_PORTABLE_U128)
+#define WAVE_HAS_R0_TAYLOR 1
+#define CPU_TAYLOR_HALF_W  491520ULL
+#define CPU_TAYLOR_GUARD   16384ULL
+
+static inline uint64_t mulhi_u64_cpu(uint64_t a, uint64_t b) {
+    return (uint64_t)(((u128)a * (u128)b) >> 64);
+}
+
+static inline uint64_t compute_taylor_s2_sh24_cpu(u128 cur_x, uint64_t p_mid) {
+    u128 pm   = (u128)p_mid;
+    u128 num1 = cur_x << 24;
+    u128 q1   = num1 / pm;
+    u128 r1   = num1 - q1 * pm;
+    u128 num2 = (q1 << 32) + ((r1 << 32) / pm);
+    u128 q2   = num2 / pm;
+    u128 r2   = num2 - q2 * pm;
+    u128 num3 = (q2 << 32) + ((r2 << 32) / pm);
+    return (uint64_t)(num3 / pm);
+}
+
+static void compute_r0_taylor_bounds_cpu(
+    uint64_t cur_b_hi,
+    uint64_t cur_b_lo,
+    double   b_double,
+    uint64_t bl,
+    uint64_t min_p_excl,
+    uint64_t p_safe,
+    uint64_t p_limit,
+    int      allow_multi,
+    uint64_t *out_p_quad_min,
+    uint64_t *out_p_lin_min,
+    uint64_t *out_p_r0_max
+) {
+    *out_p_quad_min = UINT64_MAX;
+    *out_p_lin_min  = UINT64_MAX;
+    *out_p_r0_max   = 0ULL;
+
+    if (cur_b_hi >= (1ULL << 58) || bl == 0ULL || bl > (UINT64_MAX / 30ULL)) return;
+    u128 cur_x0 = u128_make(cur_b_hi, cur_b_lo) * (u128)30ULL;
+    if (cur_x0 >= ((u128)1ULL << 104)) return;
+
+    uint64_t p_max = (p_safe < p_limit) ? p_safe : p_limit;
+    if (p_max > (1ULL << 50)) p_max = (1ULL << 50);
+
+    uint64_t L_span = bl * 30ULL;
+    uint64_t geo_min = allow_multi ? (bl * 5ULL + 1ULL) : (L_span + 1ULL);
+    if (geo_min <= min_p_excl) geo_min = min_p_excl + 1ULL;
+    if (geo_min < 2000000ULL)  geo_min = 2000000ULL;
+    if (geo_min >= p_max) return;
+
+    double x0_dbl  = b_double * 30.0;
+    double hw      = (double)CPU_TAYLOR_HALF_W;
+    double p_q_lim = x0_dbl / 1.8e19;
+
+    /* Квадратичный Тейлор (SH=24): ошибка < 0.25, S2 < 0.85*2^64, |d*S1| < 10^18 */
+    double p_q1 = pow(x0_dbl * hw * hw * hw / 0.25, 0.25);
+    double p_q2 = cbrt(x0_dbl * 16777216.0 / 0.85);
+    double p_q3 = sqrt(hw * x0_dbl * 16777216.0 / 1e18);
+    double pq_d = (double)geo_min;
+    if (p_q_lim > pq_d) pq_d = p_q_lim;
+    if (p_q1 > pq_d)    pq_d = p_q1;
+    if (p_q2 > pq_d)    pq_d = p_q2;
+    if (p_q3 > pq_d)    pq_d = p_q3;
+    uint64_t p_quad_min = (uint64_t)pq_d + 4096ULL;
+    if (p_quad_min < geo_min) p_quad_min = geo_min;
+
+    /* Линейный Тейлор (SH=32): ошибка < 0.25, X0 < 2^96, |d*S1| < 10^18 */
+    uint64_t p_lin_min = UINT64_MAX;
+    if (cur_x0 < ((u128)1ULL << 96)) {
+        double p_l1 = cbrt(x0_dbl * hw * hw / 0.25);
+        double p_l2 = sqrt(hw * x0_dbl * 4294967296.0 / 1e18);
+        double pl_d = (double)geo_min;
+        if (p_q_lim > pl_d) pl_d = p_q_lim;
+        if (p_l1 > pl_d)    pl_d = p_l1;
+        if (p_l2 > pl_d)    pl_d = p_l2;
+        p_lin_min = (uint64_t)pl_d + 4096ULL;
+        if (p_lin_min < p_quad_min) p_lin_min = p_quad_min;
+    }
+
+    if (p_quad_min < p_max) {
+        *out_p_quad_min = p_quad_min;
+        *out_p_lin_min  = p_lin_min;
+        *out_p_r0_max   = p_max;
+    }
+}
+
+/* Ускоренная обработка дельта-чанка одиночного блока через R0 < L + кусочный Тейлор по X0 */
+static void sieve_chunk_r0_taylor_mod30(
+    const uint8_t **io_p_cur,
+    const uint8_t *p_end,
+    uint64_t *io_p,
+    uint8_t *win_bits,
+    const BlockCrtFilterL1 *crt,
+    uint64_t cur_b_hi,
+    uint64_t cur_b_lo,
+    uint64_t bl,
+    uint64_t p_lin_min,
+    uint64_t p_r0_max,
+    HitPrefetchRing *hring,
+    uint64_t *io_waves,
+    uint64_t *io_act_long,
+    uint64_t *io_sleep
+) {
+    const uint8_t *p_cur = *io_p_cur;
+    uint64_t p = *io_p;
+    uint64_t l_waves = 0ULL, l_act = 0ULL;
+
+    const u128 cur_x0    = u128_make(cur_b_hi, cur_b_lo) * (u128)30ULL;
+    const uint64_t x0_lo = (uint64_t)cur_x0;
+    const uint64_t L_sp  = bl * 30ULL;
+    const u128 X_SH24    = cur_x0 << 24;
+    const u128 X_SH32    = (cur_x0 < ((u128)1ULL << 96)) ? (cur_x0 << 32) : (u128)0;
+
+    uint64_t p_mid = 0ULL, p_lim = 0ULL;
+    uint64_t q_mid_p1 = 0ULL, f_mid = 0ULL, S1 = 0ULL, S2 = 0ULL;
+    int mode_lin = 0;
+
+    while (p_cur + 12 <= p_end) {
+        if (__builtin_expect(p >= p_lim, 0)) {
+            if (p >= p_r0_max) break;
+            p_mid = p + CPU_TAYLOR_HALF_W;
+            p_lim = p_mid + CPU_TAYLOR_HALF_W - CPU_TAYLOR_GUARD;
+            u128 pm = (u128)p_mid;
+            u128 qm = cur_x0 / pm;
+            u128 rm = cur_x0 - qm * pm;
+            q_mid_p1 = (uint64_t)qm + 1ULL;
+            if (p >= p_lin_min) {
+                mode_lin = 1;
+                f_mid    = (uint64_t)((rm << 32) / pm);
+                S1       = (uint64_t)(X_SH32 / (pm * pm));
+                S2       = 0ULL;
+            } else {
+                mode_lin = 0;
+                f_mid    = (uint64_t)((rm << 24) / pm);
+                S1       = (uint64_t)(X_SH24 / (pm * pm));
+                S2       = compute_taylor_s2_sh24_cpu(cur_x0, p_mid);
+            }
+        }
+
+        const uint8_t *save_cur = p_cur;
+        uint64_t save_p = p;
+        uint64_t pv[4];
+        for (int k = 0; k < 4; k++) {
+            uint8_t b_raw = *p_cur++;
+            if (__builtin_expect(b_raw < 255, 1)) {
+                p += ((uint64_t)b_raw << 1);
+            } else {
+                uint64_t hg = (uint64_t)p_cur[0] | ((uint64_t)p_cur[1] << 8);
+                p_cur += 2;
+                p += (hg << 1);
+            }
+            pv[k] = p;
+        }
+        if (__builtin_expect(pv[3] > p_r0_max, 0)) {
+            p_cur = save_cur;
+            p     = save_p;
+            break;
+        }
+
+        __builtin_prefetch(p_cur + 256, 0, 1);
+        l_waves += 4ULL;
+
+        if (mode_lin) {
+            for (int k = 0; k < 4; k++) {
+                uint64_t pk  = pv[k];
+                int64_t  d   = (int64_t)(pk - p_mid);
+                int64_t  num = (int64_t)f_mid - d * (int64_t)S1;
+                uint64_t qk  = q_mid_p1 + (uint64_t)(num >> 32);
+                int64_t  r0  = (int64_t)(qk * pk - x0_lo);
+                if (r0 <= 0) r0 += (int64_t)pk;
+                else if ((uint64_t)r0 > pk) r0 -= (int64_t)pk;
+                if (__builtin_expect((uint64_t)r0 < L_sp, 0)) {
+                    uint64_t r = (uint64_t)r0;
+                    if (r & 1ULL) {
+                        uint64_t j = mulhi_u64_cpu(r, 0x8888888888888889ULL) >> 4;
+                        int ray = (int)MOD30_TO_BIT[r - j * 30ULL];
+                        if (ray >= 0) {
+                            l_act++;
+                            hit_ring_push_crt(hring, win_bits, crt, j, (uint8_t)(1U << ray));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int k = 0; k < 4; k++) {
+                uint64_t pk   = pv[k];
+                int64_t  d    = (int64_t)(pk - p_mid);
+                uint64_t quad = mulhi_u64_cpu((uint64_t)(d * d), S2);
+                int64_t  num  = (int64_t)f_mid - d * (int64_t)S1 + (int64_t)quad;
+                uint64_t qk   = q_mid_p1 + (uint64_t)(num >> 24);
+                int64_t  r0   = (int64_t)(qk * pk - x0_lo);
+                if (r0 <= 0) r0 += (int64_t)pk;
+                else if ((uint64_t)r0 > pk) r0 -= (int64_t)pk;
+                if (__builtin_expect((uint64_t)r0 < L_sp, 0)) {
+                    uint64_t r = (uint64_t)r0;
+                    if (r & 1ULL) {
+                        uint64_t j = mulhi_u64_cpu(r, 0x8888888888888889ULL) >> 4;
+                        int ray = (int)MOD30_TO_BIT[r - j * 30ULL];
+                        if (ray >= 0) {
+                            l_act++;
+                            hit_ring_push_crt(hring, win_bits, crt, j, (uint8_t)(1U << ray));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    *io_p_cur    = p_cur;
+    *io_p        = p;
+    *io_waves   += l_waves;
+    *io_act_long += l_act;
+    *io_sleep   += (l_waves << 3) - l_act;
+}
+
+/* Пакетный R0 < L + Тейлор для CPU L4 (sieve_tail_on_the_fly_mod30, до 256 простых за 1 расчёт) */
+static int process_tail_batch_r0_taylor_mod30(
+    const uint64_t *p_buf,
+    int cnt,
+    uint8_t *win_bits,
+    uint64_t cur_b_hi,
+    uint64_t cur_b_lo,
+    uint64_t bl,
+    uint64_t p_lin_min,
+    HitPrefetchRing *hring,
+    uint64_t *l_waves,
+    uint64_t *l_act_long,
+    uint64_t *l_sleep
+) {
+    const u128 cur_x0    = u128_make(cur_b_hi, cur_b_lo) * (u128)30ULL;
+    const uint64_t x0_lo = (uint64_t)cur_x0;
+    const uint64_t L_sp  = bl * 30ULL;
+    uint64_t p_mid       = (p_buf[0] + p_buf[cnt - 1]) >> 1;
+    if (p_buf[cnt - 1] - p_buf[0] > 2ULL * CPU_TAYLOR_HALF_W) return 0;
+
+    u128 pm = (u128)p_mid;
+    u128 qm = cur_x0 / pm;
+    u128 rm = cur_x0 - qm * pm;
+    uint64_t q_mid_p1 = (uint64_t)qm + 1ULL;
+    uint64_t l_act = 0ULL;
+
+    if (p_buf[0] >= p_lin_min && cur_x0 < ((u128)1ULL << 96)) {
+        uint64_t f_mid = (uint64_t)((rm << 32) / pm);
+        uint64_t S1    = (uint64_t)((cur_x0 << 32) / (pm * pm));
+        for (int k = 0; k < cnt; k++) {
+            uint64_t pk  = p_buf[k];
+            int64_t  d   = (int64_t)(pk - p_mid);
+            int64_t  num = (int64_t)f_mid - d * (int64_t)S1;
+            uint64_t qk  = q_mid_p1 + (uint64_t)(num >> 32);
+            int64_t  r0  = (int64_t)(qk * pk - x0_lo);
+            if (r0 <= 0) r0 += (int64_t)pk;
+            else if ((uint64_t)r0 > pk) r0 -= (int64_t)pk;
+            if (__builtin_expect((uint64_t)r0 < L_sp, 0)) {
+                uint64_t r = (uint64_t)r0;
+                if (r & 1ULL) {
+                    uint64_t j = mulhi_u64_cpu(r, 0x8888888888888889ULL) >> 4;
+                    int ray = (int)MOD30_TO_BIT[r - j * 30ULL];
+                    if (ray >= 0) {
+                        l_act++;
+                        hit_ring_push(hring, win_bits, j, (uint8_t)(1U << ray));
+                    }
+                }
+            }
+        }
+    } else {
+        uint64_t f_mid = (uint64_t)((rm << 24) / pm);
+        uint64_t S1    = (uint64_t)((cur_x0 << 24) / (pm * pm));
+        uint64_t S2    = compute_taylor_s2_sh24_cpu(cur_x0, p_mid);
+        for (int k = 0; k < cnt; k++) {
+            uint64_t pk   = p_buf[k];
+            int64_t  d    = (int64_t)(pk - p_mid);
+            uint64_t quad = mulhi_u64_cpu((uint64_t)(d * d), S2);
+            int64_t  num  = (int64_t)f_mid - d * (int64_t)S1 + (int64_t)quad;
+            uint64_t qk   = q_mid_p1 + (uint64_t)(num >> 24);
+            int64_t  r0   = (int64_t)(qk * pk - x0_lo);
+            if (r0 <= 0) r0 += (int64_t)pk;
+            else if ((uint64_t)r0 > pk) r0 -= (int64_t)pk;
+            if (__builtin_expect((uint64_t)r0 < L_sp, 0)) {
+                uint64_t r = (uint64_t)r0;
+                if (r & 1ULL) {
+                    uint64_t j = mulhi_u64_cpu(r, 0x8888888888888889ULL) >> 4;
+                    int ray = (int)MOD30_TO_BIT[r - j * 30ULL];
+                    if (ray >= 0) {
+                        l_act++;
+                        hit_ring_push(hring, win_bits, j, (uint8_t)(1U << ray));
+                    }
+                }
+            }
+        }
+    }
+
+    *l_waves    += (uint64_t)cnt;
+    *l_act_long += l_act;
+    *l_sleep    += ((uint64_t)cnt << 3) - l_act;
+    return cnt;
+}
+#else
+#define WAVE_HAS_R0_TAYLOR 0
+#endif
+
 #if WAVE_X86_RUNTIME_DISPATCH
 __attribute__((target("avx2")))
 static int process_tail_batch_mod30_avx2(
@@ -2988,6 +3639,9 @@ static inline void process_tail_batch_mod30(
     uint64_t p_safe,
     uint64_t p_avx_min,
     uint64_t p_avx_max,
+    uint64_t p_r0_quad_min,
+    uint64_t p_r0_lin_min,
+    uint64_t p_r0_max,
     HitPrefetchRing *hring,
     uint64_t *l_waves,
     uint64_t *l_short,
@@ -2996,8 +3650,18 @@ static inline void process_tail_batch_mod30(
 ) {
     int idx = 0;
 
+#if WAVE_HAS_R0_TAYLOR
+    if (__builtin_expect(cnt >= 1 && p_buf[0] >= p_r0_quad_min && p_buf[cnt - 1] <= p_r0_max, 1)) {
+        idx = process_tail_batch_r0_taylor_mod30(
+            p_buf, cnt, win_bits, cur_b_hi, cur_b_lo, bl, p_r0_lin_min, hring, l_waves, l_act_long, l_sleep
+        );
+    }
+#else
+    (void)p_r0_quad_min; (void)p_r0_lin_min; (void)p_r0_max;
+#endif
+
 #if WAVE_X86_RUNTIME_DISPATCH
-    if (__builtin_expect(cpu_has_avx2() && cnt >= 4 && p_buf[0] >= p_avx_min && p_buf[cnt - 1] <= p_avx_max, 1)) {
+    if (__builtin_expect(idx == 0 && cpu_has_avx2() && cnt >= 4 && p_buf[0] >= p_avx_min && p_buf[cnt - 1] <= p_avx_max, 1)) {
         idx = process_tail_batch_mod30_avx2(
             p_buf, m_buf, cnt, win_bits, cur_b_lo, b_double, bl, hring, l_waves, l_act_long, l_sleep
         );
@@ -3226,6 +3890,13 @@ static int64_t sieve_tail_on_the_fly_mod30(
     uint64_t n_sm_2x = n_sm_4x;
     while (n_sm_2x < n_sm && sm_q[n_sm_2x] <= 32768U) n_sm_2x++;
 
+    uint64_t t_r0_quad_min = UINT64_MAX, t_r0_lin_min = UINT64_MAX, t_r0_max = 0ULL;
+#if WAVE_HAS_R0_TAYLOR
+    compute_r0_taylor_bounds_cpu(
+        cur_b_hi, cur_b_lo, b_double, bl, tail_min_p, p_safe, p_hi, 0,
+        &t_r0_quad_min, &t_r0_lin_min, &t_r0_max
+    );
+#endif
     uint64_t tb_start   = p_lo / 30ULL;
     uint64_t tb_end     = p_hi / 30ULL;
     uint64_t total_tb   = tb_end - tb_start + 1ULL;
@@ -3534,6 +4205,7 @@ static int64_t sieve_tail_on_the_fly_mod30(
                                 process_tail_batch_mod30(
                                     p_buf, m_buf, p_cnt,
                                     win_bits, cur_b_hi, cur_b_lo, b_double, bl, p_safe, p_avx_min, p_avx_max,
+                                    t_r0_quad_min, t_r0_lin_min, t_r0_max,
                                     &hring, &l_waves, &l_short, &l_act_long, &l_sleep
                                 );
                                 p_cnt = 0;
@@ -3569,6 +4241,7 @@ static int64_t sieve_tail_on_the_fly_mod30(
                 process_tail_batch_mod30(
                     p_buf, m_buf, p_cnt,
                     win_bits, cur_b_hi, cur_b_lo, b_double, bl, p_safe, p_avx_min, p_avx_max,
+                    t_r0_quad_min, t_r0_lin_min, t_r0_max,
                     &hring, &l_waves, &l_short, &l_act_long, &l_sleep
                 );
             }
@@ -3892,11 +4565,11 @@ static uint64_t choose_cpu_gpu_split_p(
         double cpu_scale_h = sqrt(0.50 / cpu_bw);
         if (cpu_scale_h < 0.5) cpu_scale_h = 0.5;
         if (cpu_scale_h > 2.5) cpu_scale_h = 2.5;
-        cpu_w_c = (is_super ? 1.70 : 1.30) / cpu_bw;
-        cpu_h_c = (is_super ? 9.50 : 9.00) * cpu_scale_h;
-        gpu_sp  = gpu_spt * 0.70;
-        gpu_w_c = (gpu_spt * 0.30) / 33.4;
-        gpu_h_c = (is_super ? 25.5 : 6.00) * cpu_scale_h;
+        cpu_w_c = is_super ? (0.45 + 1.40 / cpu_bw) : (1.30 / cpu_bw);
+        cpu_h_c = (is_super ? 15.4 : 9.00) * cpu_scale_h;
+        gpu_sp  = gpu_spt * 0.78;
+        gpu_w_c = (gpu_spt * 0.32) / 33.4;
+        gpu_h_c = (is_super ? 18.8 : 6.00) * cpu_scale_h;
     }
     double w_d     = (double)win_b30;
     double p_st_d  = (double)p_cpu_start;
@@ -3960,7 +4633,7 @@ static uint64_t choose_pass2_gpu_split_p(
     double p_root = sqrt((double)eff_split_odd) + 1024.0;
     double p_hbuf = 6.0 * (double)bl;
 
-    /* Нижний безопасный предел для квадратичного Тейлора и буфера попаданий GPU в Проходе 2 */
+    /* Нижний безопасный предел для GPU в Проходе 2 + порог быстрого одноударного ядра K3 R0 (p > 30*bl) */
     double p_min = (bl >= 5000000000ULL) ? 214999999999.0 : 100000000001.0;
     if ((double)min_sp + 1024.0 > p_min) p_min = (double)min_sp + 1024.0;
     if ((double)bl + 1024.0 > p_min)     p_min = (double)bl + 1024.0;
@@ -3968,6 +4641,18 @@ static uint64_t choose_pass2_gpu_split_p(
     if (p_s2   > p_min) p_min = p_s2;
     if (p_root > p_min) p_min = p_root;
     if (p_hbuf > p_min) p_min = p_hbuf;
+
+    /* Гарантируем попадание GPU в быстрый режим K3 R0 (в 3x быстрее 8-лучевого), если остаётся >= 100B */
+    double x0_dbl    = b_double * 30.0;
+    double p_r0_quad = pow(x0_dbl * half_w * half_w * half_w / 0.35, 0.25);
+    double p_r0_s2   = cbrt(x0_dbl * 16777216.0 / 0.85);
+    double p_r0_min  = 30.0 * (double)bl + 1.0;
+    if (p_r0_quad > p_r0_min) p_r0_min = p_r0_quad;
+    if (p_r0_s2   > p_r0_min) p_r0_min = p_r0_s2;
+    p_r0_min += 4096.0;
+    if (p_r0_min > p_min && p_r0_min + 100000000000.0 < (double)eff_split_odd) {
+        p_min = p_r0_min;
+    }
 
     if (p_min + 100000000000.0 >= (double)eff_split_odd) return eff_split_odd;
 
@@ -3981,10 +4666,10 @@ static uint64_t choose_pass2_gpu_split_p(
         if (cpu_scale_h > 2.5) cpu_scale_h = 2.5;
 
         double cpu_w_c = 1.35 / cpu_eff;
-        double cpu_h_c = 10.5 * cpu_scale_h;
-        double gpu_sp  = g_hw_profile.gpu_sec_per_t * 0.80;
+        double cpu_h_c = 5.80 * cpu_scale_h;
+        double gpu_sp  = g_hw_profile.gpu_sec_per_t * 1.25;
         double gpu_w_c = (g_hw_profile.gpu_sec_per_t * 0.35) / 33.4;
-        double gpu_h_c = 14.0 * cpu_scale_h;
+        double gpu_h_c = 22.0 * cpu_scale_h;
 
         double w_d    = (double)bl;
         double p_st_d = (double)min_sp;
@@ -4060,6 +4745,7 @@ static void sieve_chunk_avx2_mod30(
     uint32_t *io_p_mod30,
     const uint8_t *hg2_mod30,
     uint8_t *win_bits,
+    const BlockCrtFilterL1 *crt,
     uint64_t cur_b_lo,
     double b_double,
     uint64_t bl,
@@ -4195,14 +4881,14 @@ static void sieve_chunk_avx2_mod30(
                     uint64_t hits = h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7;
                     l_act_long += hits;
                     l_sleep    += 8ULL - hits;
-                    if (h0) hit_ring_push(hring, win_bits, j0, 0x01U);
-                    if (h1) hit_ring_push(hring, win_bits, j1, 0x02U);
-                    if (h2) hit_ring_push(hring, win_bits, j2, 0x04U);
-                    if (h3) hit_ring_push(hring, win_bits, j3, 0x08U);
-                    if (h4) hit_ring_push(hring, win_bits, j4, 0x10U);
-                    if (h5) hit_ring_push(hring, win_bits, j5, 0x20U);
-                    if (h6) hit_ring_push(hring, win_bits, j6, 0x40U);
-                    if (h7) hit_ring_push(hring, win_bits, j7, 0x80U);
+                    if (h0) hit_ring_push_crt(hring, win_bits, crt, j0, 0x01U);
+                    if (h1) hit_ring_push_crt(hring, win_bits, crt, j1, 0x02U);
+                    if (h2) hit_ring_push_crt(hring, win_bits, crt, j2, 0x04U);
+                    if (h3) hit_ring_push_crt(hring, win_bits, crt, j3, 0x08U);
+                    if (h4) hit_ring_push_crt(hring, win_bits, crt, j4, 0x10U);
+                    if (h5) hit_ring_push_crt(hring, win_bits, crt, j5, 0x20U);
+                    if (h6) hit_ring_push_crt(hring, win_bits, crt, j6, 0x40U);
+                    if (h7) hit_ring_push_crt(hring, win_bits, crt, j7, 0x80U);
                 }
             }
 
@@ -4374,6 +5060,10 @@ EXPORT int64_t sieve_from_shards_mod30_c(
         }
     }
 
+    BlockCrtFilterL1 blk_crt;
+    block_crt_l1_alloc(&blk_crt);
+
+
     uint64_t total_blocks_est = u128_lo(u128_div_u64(
         u128_sub(u128_add(total_b_128, u128_from_u64(blk_len)), u128_from_u64(1ULL)),
         blk_len
@@ -4414,6 +5104,7 @@ EXPORT int64_t sieve_from_shards_mod30_c(
         uint64_t cur_b_hi = u128_hi(cur_b);
         uint64_t cur_b_lo = u128_lo(cur_b);
         uint64_t p_safe   = compute_p_safe_mod30(cur_b);
+        block_crt_l1_set_block(&blk_crt, cur_b_hi, cur_b_lo, sm_pool.max_p);
 
         uint64_t blk_waves_used  = 0ULL;
         uint64_t blk_short_waves = 0ULL;
@@ -4508,6 +5199,13 @@ EXPORT int64_t sieve_from_shards_mod30_c(
         if (p_avx_min <= min_shard_p) p_avx_min = min_shard_p + 1ULL;
         uint64_t p_avx_max = (p_safe < cpu_p_limit) ? p_safe : cpu_p_limit;
         if (p_avx_max > (1ULL << 50)) p_avx_max = (1ULL << 50);
+        uint64_t p_r0_quad_min = UINT64_MAX, p_r0_lin_min = UINT64_MAX, p_r0_max = 0ULL;
+#if WAVE_HAS_R0_TAYLOR
+        compute_r0_taylor_bounds_cpu(
+            cur_b_hi, cur_b_lo, b_double, bl, min_shard_p, p_safe, cpu_p_limit, 0,
+            &p_r0_quad_min, &p_r0_lin_min, &p_r0_max
+        );
+#endif
 
         /* Отбрасываем тома, покрытые L1+L2 (<= min_shard_p) или отданные GPU (>= cpu_p_limit) */
         int blk_num_shards = 0;
@@ -4702,11 +5400,21 @@ EXPORT int64_t sieve_from_shards_mod30_c(
                 hring.head  = 0U;
                 hring.count = 0U;
 				
+#if WAVE_HAS_R0_TAYLOR
+                if (__builtin_expect(p >= p_r0_quad_min && p < p_r0_max && (p_cur + 12 <= p_end), 1)) {
+                    sieve_chunk_r0_taylor_mod30(
+                        &p_cur, p_end, &p,
+                        win_bits, &blk_crt, cur_b_hi, cur_b_lo, bl, p_r0_lin_min, p_r0_max,
+                        &hring, &l_waves, &l_act_long, &l_sleep
+                    );
+                    p_mod30 = (uint32_t)(p % 30ULL);
+                }
+#endif
 #if WAVE_X86_RUNTIME_DISPATCH
                 if (__builtin_expect(cpu_has_avx2() && p >= p_avx_min && p < p_avx_max && (p_cur + 12 <= p_end), 1)) {
                     sieve_chunk_avx2_mod30(
                         &p_cur, p_end, &p, &p_mod30, HG2_MOD30,
-                        win_bits, cur_b_lo, b_double, bl, p_avx_max,
+                        win_bits, &blk_crt, cur_b_lo, b_double, bl, p_avx_max,
                         &hring, &l_waves, &l_act_long, &l_sleep
                     );
                 }
@@ -4735,7 +5443,7 @@ EXPORT int64_t sieve_from_shards_mod30_c(
                     __builtin_prefetch(p_cur + 256, 0, 1);
                     l_waves++;
 
-                    uint64_t rem = mod128_u64_hw(cur_b_hi, cur_b_lo, p);
+                    uint64_t rem = mod128_u64_fast(cur_b_hi, cur_b_lo, b_double, p);
                     uint64_t u0  = (rem == 0ULL) ? 0ULL : (p - rem);
 
                     uint64_t c30       = (uint64_t)C30_LUT[p_mod30];
@@ -4768,25 +5476,25 @@ EXPORT int64_t sieve_from_shards_mod30_c(
                             uint64_t hits = h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7;
                             l_act_long += hits;
                             l_sleep    += 8ULL - hits;
-                            if (h0) hit_ring_push(&hring, win_bits, j0, 0x01U);
-                            if (h1) hit_ring_push(&hring, win_bits, j1, 0x02U);
-                            if (h2) hit_ring_push(&hring, win_bits, j2, 0x04U);
-                            if (h3) hit_ring_push(&hring, win_bits, j3, 0x08U);
-                            if (h4) hit_ring_push(&hring, win_bits, j4, 0x10U);
-                            if (h5) hit_ring_push(&hring, win_bits, j5, 0x20U);
-                            if (h6) hit_ring_push(&hring, win_bits, j6, 0x40U);
-                            if (h7) hit_ring_push(&hring, win_bits, j7, 0x80U);
+                            if (h0) hit_ring_push_crt(&hring, win_bits, &blk_crt, j0, 0x01U);
+                            if (h1) hit_ring_push_crt(&hring, win_bits, &blk_crt, j1, 0x02U);
+                            if (h2) hit_ring_push_crt(&hring, win_bits, &blk_crt, j2, 0x04U);
+                            if (h3) hit_ring_push_crt(&hring, win_bits, &blk_crt, j3, 0x08U);
+                            if (h4) hit_ring_push_crt(&hring, win_bits, &blk_crt, j4, 0x10U);
+                            if (h5) hit_ring_push_crt(&hring, win_bits, &blk_crt, j5, 0x20U);
+                            if (h6) hit_ring_push_crt(&hring, win_bits, &blk_crt, j6, 0x40U);
+                            if (h7) hit_ring_push_crt(&hring, win_bits, &blk_crt, j7, 0x80U);
                         }
                     } else if (p <= p_safe) {
                         l_short++;
-                        for (uint64_t j = j0; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x01U);
-                        for (uint64_t j = j1; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x02U);
-                        for (uint64_t j = j2; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x04U);
-                        for (uint64_t j = j3; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x08U);
-                        for (uint64_t j = j4; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x10U);
-                        for (uint64_t j = j5; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x20U);
-                        for (uint64_t j = j6; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x40U);
-                        for (uint64_t j = j7; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x80U);
+                        for (uint64_t j = j0; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x01U);
+                        for (uint64_t j = j1; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x02U);
+                        for (uint64_t j = j2; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x04U);
+                        for (uint64_t j = j3; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x08U);
+                        for (uint64_t j = j4; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x10U);
+                        for (uint64_t j = j5; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x20U);
+                        for (uint64_t j = j6; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x40U);
+                        for (uint64_t j = j7; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &blk_crt, j, 0x80U);
                     } else {
                         int is_short = (p <= bl);
                         if (is_short) l_short++;
@@ -4890,7 +5598,7 @@ EXPORT int64_t sieve_from_shards_mod30_c(
             if (gpu_started) gpu_tail_job_join(&gpu_job);
             for (int s = 0; s < num_shards; s++) free(s_indices[s].entries);
             free(s_indices); free(sh_min_p); free(sh_max_p); free(sh_fsz); free(sh_bytes); free(blk_paths); free(blk_indices);
-            free_medium_wave_pool_mod30(&med_pool);
+            block_crt_l1_free(&blk_crt); free_medium_wave_pool_mod30(&med_pool);
             free_small_wave_pool_mod30(&sm_pool);
             free(win_bits); free(rbuf0); free(rbuf1);
 #ifdef _WIN32
@@ -4967,7 +5675,7 @@ EXPORT int64_t sieve_from_shards_mod30_c(
                 leave_c_work();
                 for (int s = 0; s < num_shards; s++) free(s_indices[s].entries);
                 free(s_indices); free(sh_min_p); free(sh_max_p); free(sh_fsz); free(sh_bytes); free(blk_paths); free(blk_indices);
-                free_medium_wave_pool_mod30(&med_pool);
+                block_crt_l1_free(&blk_crt); free_medium_wave_pool_mod30(&med_pool);
                 free_small_wave_pool_mod30(&sm_pool);
                 free(win_bits); free(rbuf0); free(rbuf1);
 #ifdef _WIN32
@@ -5062,7 +5770,7 @@ EXPORT int64_t sieve_from_shards_mod30_c(
 
     for (int s = 0; s < num_shards; s++) free(s_indices[s].entries);
     free(s_indices); free(sh_min_p); free(sh_max_p); free(sh_fsz); free(sh_bytes); free(blk_paths); free(blk_indices);
-    free_medium_wave_pool_mod30(&med_pool);
+    block_crt_l1_free(&blk_crt); free_medium_wave_pool_mod30(&med_pool);
     free_small_wave_pool_mod30(&sm_pool);
     free(win_bits);
     free(rbuf0);
@@ -5107,8 +5815,12 @@ EXPORT int64_t sieve_from_shards_mod30_c(
 #define SUPER_SUB_BUCKETS     4096U                            /* 512 подполос (64 КиБ) x 8 лучей */
 #define SUPER_ACC_CAP         65535U                           /* 256 КиБ накопитель на (блок, макро-полоса); <= 65535 гарантирует отсутствие переполнения uint16_t */
 #define SUPER_TL_CAP          1024U                            /* 4 КиБ на (блок, макро-полоса) в потоке */
-#define SUPER_REC_MAGIC_DENSE  0x53573034U                     /* "SW04": плотный 2-байтовый формат */
-#define SUPER_REC_MAGIC_SPARSE 0x53573035U                     /* "SW05": хвостовой 4-байтовый формат (< 2048 ударов) */
+#define SUPER_REC_MAGIC_DENSE  0x53573034U                     /* "SW04": старый 2-байтовый формат (совместимость) */
+#define SUPER_REC_MAGIC_SPARSE 0x53573035U                     /* "SW05": хвостовой 4-байтовый формат (< 512 ударов) */
+#define SUPER_REC_MAGIC_RICE   0x53573036U                     /* "SW06": сортировка + дельта Голомба — Райса (~1.69 Б/удар) */
+#define SUPER_RICE_TMP_BYTES   262144U                         /* 256 КиБ рабочий буфер кодирования на блок */
+
+/* Константы SUPER_CRT_M0..M4 и build_super_crt_tpl определены выше в общем разделе CRT */
 #define SUPER_WR_BUF_BYTES    (32ULL * 1024ULL * 1024ULL)      /* 32 МиБ на буфер записи */
 #define SUPER_WR_CPU_SOFT_MB  768ULL                           /* Потолок без ожидания для CPU-потоков */
 #define SUPER_WR_MAX_POOL_MB  1536ULL                          /* Потолок пула (GPU никогда не ждёт диск до 1.5 ГиБ) */
@@ -5133,10 +5845,15 @@ static inline void super_divmod_bl(
 }
 
 typedef struct {
-    uint32_t magic;      /* SUPER_REC_MAGIC_DENSE или SUPER_REC_MAGIC_SPARSE */
+    uint32_t magic;      /* SUPER_REC_MAGIC_RICE / DENSE / SPARSE */
     uint32_t macro_s;    /* 0 .. 255 */
     uint32_t hit_count;  /* число попаданий в записи */
 } SuperRecHeader;
+
+typedef struct {
+    uint32_t payload_bytes; /* размер битового потока в байтах (кратен 8, включая 8-байтный guard) */
+    uint32_t rice_k;        /* параметр Райса k в [4..20] */
+} SuperRiceHeader;
 
 typedef struct {
     uint32_t *buf;       /* [SUPER_ACC_CAP] упакованные 28-битные удары внутри 32-МиБ полосы */
@@ -5168,7 +5885,18 @@ typedef struct {
     uint8_t        **blk_bufs;       /* [b] -> текущий активный 32-МиБ буфер блока b */
     size_t          *blk_bytes;      /* [b] -> текущее заполнение blk_bufs[b] в байтах */
     int             *blk_is_ovf;     /* [b] -> является ли blk_bufs[b] временным резервным */
-    SuperStripeAcc  *acc;            /* [b * 256 + macro_s] -> накопитель перед 2-байтовым сжатием */
+    SuperStripeAcc  *acc;            /* [b * 256 + macro_s] -> накопитель перед сжатием Голомба — Райса */
+    uint16_t       **blk_sort_tmp;   /* [b] -> [SUPER_ACC_CAP] буфер сортировки (128 КиБ/блок) */
+    uint8_t        **blk_rice_tmp;   /* [b] -> [SUPER_RICE_TMP_BYTES] буфер кодирования (256 КиБ/блок) */
+
+    /* CRT-предфильтр малых простых 7..67 (read-only в Проходе 1) */
+    int              crt_enabled;
+    uint8_t         *crt_t0;
+    uint8_t         *crt_t1;
+    uint8_t         *crt_t2;
+    uint8_t         *crt_t3;
+    uint8_t         *crt_t4;
+    uint32_t        *blk_crt_mod;    /* [b * 5 + 0..4]: b_start_blk[b] % M_i */
 
     /* Список свободных буферов и неограниченная очередь на фоновую запись */
     SuperBufNode    *free_head;
@@ -5208,34 +5936,44 @@ typedef struct {
 } SuperHitWriter;
 
 typedef struct {
-    uint32_t *buf; /* [b * 256 + macro_s][SUPER_TL_CAP] */
-    uint32_t *cnt; /* [b * 256 + macro_s] */
+    uint32_t *buf;           /* [b * 256 + macro_s][SUPER_TL_CAP] */
+    uint32_t *cnt;           /* [b * 256 + macro_s] */
+    uint32_t *spare_acc_buf; /* [SUPER_ACC_CAP] сменный 256-КиБ накопитель для lock-free кодирования Райса */
+    uint16_t *sort_tmp;      /* [SUPER_ACC_CAP] 128-КиБ рабочий буфер сортировки потока */
+    uint8_t  *rice_tmp;      /* [SUPER_RICE_TMP_BYTES] 256-КиБ рабочий буфер кодирования потока */
     int       num_blocks;
 } SuperThreadLocalBuf;
 
 static int super_tl_alloc(SuperThreadLocalBuf *tl, int num_blocks) {
+    memset(tl, 0, sizeof(*tl));
     tl->num_blocks = num_blocks;
-    if (num_blocks <= 1) {
-        tl->buf = NULL;
-        tl->cnt = NULL;
-        return 0;
-    }
+    if (num_blocks <= 1) return 0;
     size_t slots = (size_t)num_blocks * SUPER_MACRO_STRIPES;
     tl->buf = (uint32_t *)malloc(slots * SUPER_TL_CAP * sizeof(uint32_t));
     tl->cnt = (uint32_t *)calloc(slots, sizeof(uint32_t));
     if (!tl->buf || !tl->cnt) {
         free(tl->buf); free(tl->cnt);
-        tl->buf = NULL; tl->cnt = NULL;
+        memset(tl, 0, sizeof(*tl));
         return -1;
+    }
+    tl->spare_acc_buf = (uint32_t *)malloc((size_t)SUPER_ACC_CAP * sizeof(uint32_t));
+    tl->sort_tmp      = (uint16_t *)malloc((size_t)SUPER_ACC_CAP * sizeof(uint16_t));
+    tl->rice_tmp      = (uint8_t  *)malloc((size_t)SUPER_RICE_TMP_BYTES);
+    if (!tl->spare_acc_buf || !tl->sort_tmp || !tl->rice_tmp) {
+        free(tl->spare_acc_buf); free(tl->sort_tmp); free(tl->rice_tmp);
+        tl->spare_acc_buf = NULL; tl->sort_tmp = NULL; tl->rice_tmp = NULL;
     }
     return 0;
 }
 
 static void super_tl_free(SuperThreadLocalBuf *tl) {
+    if (!tl) return;
     free(tl->buf);
     free(tl->cnt);
-    tl->buf = NULL;
-    tl->cnt = NULL;
+    free(tl->spare_acc_buf);
+    free(tl->sort_tmp);
+    free(tl->rice_tmp);
+    memset(tl, 0, sizeof(*tl));
 }
 
 static void super_writer_bg_loop(SuperHitWriter *w) {
@@ -5512,7 +6250,200 @@ static uint8_t *super_writer_swap_buffer(
     return fresh;
 }
 
-/* Сжатие накопителя макро-полосы (2 байта на попадание) напрямую в 32-МиБ выходной буфер */
+
+
+static inline int super_crt_survives(
+    const SuperHitWriter *w,
+    int b,
+    uint64_t off_in_blk,
+    uint8_t bit_mask
+) {
+    const uint32_t *bm = w->blk_crt_mod + (size_t)b * 5ULL;
+    if ((w->crt_t0[(bm[0] + off_in_blk) % (uint64_t)SUPER_CRT_M0] & bit_mask) == 0U) return 0;
+    if ((w->crt_t1[(bm[1] + off_in_blk) % (uint64_t)SUPER_CRT_M1] & bit_mask) == 0U) return 0;
+    if ((w->crt_t2[(bm[2] + off_in_blk) % (uint64_t)SUPER_CRT_M2] & bit_mask) == 0U) return 0;
+    if ((w->crt_t3[(bm[3] + off_in_blk) % (uint64_t)SUPER_CRT_M3] & bit_mask) == 0U) return 0;
+    if ((w->crt_t4[(bm[4] + off_in_blk) % (uint64_t)SUPER_CRT_M4] & bit_mask) == 0U) return 0;
+    return 1;
+}
+
+static inline uint64_t super_load_u64_unaligned(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(uint64_t));
+    return v;
+}
+
+/* Быстрое кодирование Голомба — Райса для отсортированных 28-битных попаданий с дедупликацией */
+static uint32_t super_rice_encode_28(
+    const uint32_t *src,
+    uint32_t cnt,
+    uint16_t *sorted_lo,
+    uint8_t  *out_buf,
+    uint32_t *out_unique_cnt,
+    uint32_t *out_rice_k
+) {
+    uint16_t b_cnt[4096];
+    uint32_t b_off[4096];
+    memset(b_cnt, 0, sizeof(b_cnt));
+    for (uint32_t i = 0U; i < cnt; i++) {
+        b_cnt[src[i] >> 16]++;
+    }
+    uint32_t sum = 0U;
+    for (uint32_t b = 0U; b < 4096U; b++) {
+        b_off[b] = sum;
+        sum += (uint32_t)b_cnt[b];
+    }
+    for (uint32_t i = 0U; i < cnt; i++) {
+        uint32_t v = src[i];
+        sorted_lo[b_off[v >> 16]++] = (uint16_t)(v & 0xFFFFU);
+    }
+
+    uint32_t k = 11U;
+    if (cnt < 40960U) {
+        uint32_t target = 186065279U / (cnt > 0U ? cnt : 1U);
+        k = (target > 1U) ? (31U - (uint32_t)__builtin_clz(target)) : 4U;
+        if (k < 4U)  k = 4U;
+        if (k > 20U) k = 20U;
+    }
+    const uint32_t r_mask     = (1U << k) - 1U;
+    const uint32_t q_fast_lim = 52U - k;
+
+    uint64_t *out64 = (uint64_t *)out_buf;
+    size_t   wpos   = 0;
+    uint64_t bitbuf = 0ULL;
+    uint32_t bitcnt = 0U;
+
+    uint32_t prev_v = 0U;
+    uint32_t u_cnt  = 0U;
+    uint32_t pos    = 0U;
+
+    for (uint32_t b = 0U; b < 4096U; b++) {
+        uint32_t c = (uint32_t)b_cnt[b];
+        if (c == 0U) continue;
+        uint16_t *arr = sorted_lo + pos;
+        pos += c;
+
+        for (uint32_t i = 1U; i < c; i++) {
+            uint16_t key = arr[i];
+            uint32_t j = i;
+            while (j > 0U && arr[j - 1U] > key) {
+                arr[j] = arr[j - 1U];
+                j--;
+            }
+            arr[j] = key;
+        }
+
+        uint32_t hi = b << 16;
+        for (uint32_t i = 0U; i < c; i++) {
+            uint32_t v = hi | (uint32_t)arr[i];
+            uint32_t delta;
+            if (__builtin_expect(u_cnt == 0U, 0)) {
+                delta = v;
+            } else {
+                if (__builtin_expect(v == prev_v, 0)) continue;
+                delta = v - prev_v - 1U;
+            }
+            prev_v = v;
+            u_cnt++;
+
+            uint32_t q = delta >> k;
+            uint32_t r = delta & r_mask;
+
+            if (__builtin_expect(q < q_fast_lim, 1)) {
+                uint64_t code = (1ULL << q) | ((uint64_t)r << (q + 1U));
+                uint32_t len  = q + 1U + k;
+                bitbuf |= (code << bitcnt);
+                bitcnt += len;
+                if (bitcnt >= 64U) {
+                    out64[wpos++] = bitbuf;
+                    bitcnt -= 64U;
+                    bitbuf = code >> (len - bitcnt);
+                }
+            } else {
+                while (q >= 32U) {
+                    uint32_t space = 64U - bitcnt;
+                    if (q >= space) {
+                        out64[wpos++] = bitbuf;
+                        bitbuf = 0ULL;
+                        q -= space;
+                        bitcnt = 0U;
+                    } else {
+                        bitcnt += q;
+                        q = 0U;
+                    }
+                }
+                if (bitcnt + q >= 64U) {
+                    out64[wpos++] = bitbuf;
+                    bitbuf = 0ULL;
+                    bitcnt = (bitcnt + q) - 64U;
+                } else {
+                    bitcnt += q;
+                }
+                bitbuf |= (1ULL << bitcnt);
+                bitcnt++;
+                if (bitcnt == 64U) {
+                    out64[wpos++] = bitbuf;
+                    bitbuf = 0ULL;
+                    bitcnt = 0U;
+                }
+                bitbuf |= ((uint64_t)r << bitcnt);
+                if (bitcnt + k >= 64U) {
+                    out64[wpos++] = bitbuf;
+                    uint32_t used = 64U - bitcnt;
+                    bitbuf = (used < 64U) ? ((uint64_t)r >> used) : 0ULL;
+                    bitcnt = (bitcnt + k) - 64U;
+                } else {
+                    bitcnt += k;
+                }
+            }
+        }
+    }
+
+    if (bitcnt > 0U) {
+        out64[wpos++] = bitbuf;
+    }
+    out64[wpos++] = 0ULL; /* 8-байтный guard для быстрого 64-битного декодера */
+
+    *out_unique_cnt = u_cnt;
+    *out_rice_k     = k;
+    return (uint32_t)(wpos * sizeof(uint64_t));
+}
+
+static void super_writer_commit_rice_locked(
+    SuperHitWriter *w,
+    int b,
+    uint32_t macro_s,
+    uint32_t u_cnt,
+    uint32_t rice_k,
+    uint32_t enc_bytes,
+    const uint8_t *rice_buf,
+    int is_gpu_caller
+) {
+    size_t rec_bytes = sizeof(SuperRecHeader) + sizeof(SuperRiceHeader) + (size_t)enc_bytes;
+    if (w->blk_bytes[b] + rec_bytes > w->buf_cap_bytes) {
+        int new_ovf = 0;
+        w->blk_bufs[b]   = super_writer_swap_buffer(w, b, w->blk_bufs[b], w->blk_bytes[b], w->blk_is_ovf[b], is_gpu_caller, &new_ovf);
+        w->blk_bytes[b]  = 0;
+        w->blk_is_ovf[b] = new_ovf;
+    }
+    uint8_t *dst = w->blk_bufs[b] + w->blk_bytes[b];
+    SuperRecHeader hdr;
+    hdr.magic     = SUPER_REC_MAGIC_RICE;
+    hdr.macro_s   = macro_s;
+    hdr.hit_count = u_cnt;
+    SuperRiceHeader rh;
+    rh.payload_bytes = enc_bytes;
+    rh.rice_k        = rice_k;
+    memcpy(dst, &hdr, sizeof(SuperRecHeader));
+    memcpy(dst + sizeof(SuperRecHeader), &rh, sizeof(SuperRiceHeader));
+    memcpy(dst + sizeof(SuperRecHeader) + sizeof(SuperRiceHeader), rice_buf, (size_t)enc_bytes);
+    w->blk_bytes[b] += rec_bytes;
+
+    #pragma omp atomic
+    w->hits_written += (uint64_t)u_cnt;
+}
+
+/* Сжатие накопителя макро-полосы (финальный слив в конце Прохода 1 или резерв без lock-free буфера) */
 static void super_writer_flush_acc_locked(
     SuperHitWriter *w,
     int b,
@@ -5524,50 +6455,12 @@ static void super_writer_flush_acc_locked(
     uint32_t cnt = acc->count;
     if (cnt == 0U) return;
 
-    if (cnt >= 2048U) {
-        uint16_t b_cnt[SUPER_SUB_BUCKETS];
-        uint32_t b_off[SUPER_SUB_BUCKETS];
-        memset(b_cnt, 0, sizeof(b_cnt));
-
-        const uint32_t *src = acc->buf;
-        for (uint32_t i = 0U; i < cnt; i++) {
-            uint32_t pk  = src[i];
-            uint32_t bkt = ((pk >> 16) & 0xFF8U) | (pk & 7U);
-            b_cnt[bkt]++;
-        }
-
-        uint32_t sum = 0U;
-        for (uint32_t bkt = 0U; bkt < SUPER_SUB_BUCKETS; bkt++) {
-            b_off[bkt] = sum;
-            sum += (uint32_t)b_cnt[bkt];
-        }
-
-        size_t rec_bytes = sizeof(SuperRecHeader) +
-                           (size_t)SUPER_SUB_BUCKETS * sizeof(uint16_t) +
-                           (size_t)cnt * sizeof(uint16_t);
-        if (w->blk_bytes[b] + rec_bytes > w->buf_cap_bytes) {
-            int new_ovf = 0;
-            w->blk_bufs[b]   = super_writer_swap_buffer(w, b, w->blk_bufs[b], w->blk_bytes[b], w->blk_is_ovf[b], is_gpu_caller, &new_ovf);
-            w->blk_bytes[b]  = 0;
-            w->blk_is_ovf[b] = new_ovf;
-        }
-
-        uint8_t *dst = w->blk_bufs[b] + w->blk_bytes[b];
-        SuperRecHeader hdr;
-        hdr.magic     = SUPER_REC_MAGIC_DENSE;
-        hdr.macro_s   = macro_s;
-        hdr.hit_count = cnt;
-        memcpy(dst, &hdr, sizeof(SuperRecHeader));
-        memcpy(dst + sizeof(SuperRecHeader), b_cnt, (size_t)SUPER_SUB_BUCKETS * sizeof(uint16_t));
-
-        uint16_t *out_rel = (uint16_t *)(dst + sizeof(SuperRecHeader) + (size_t)SUPER_SUB_BUCKETS * sizeof(uint16_t));
-        for (uint32_t i = 0U; i < cnt; i++) {
-            uint32_t pk  = src[i];
-            uint32_t bkt = ((pk >> 16) & 0xFF8U) | (pk & 7U);
-            out_rel[b_off[bkt]++] = (uint16_t)((pk >> 3) & 0xFFFFU);
-        }
-
-        w->blk_bytes[b] += rec_bytes;
+    if (cnt >= 512U && w->blk_sort_tmp && w->blk_sort_tmp[b] && w->blk_rice_tmp && w->blk_rice_tmp[b]) {
+        uint32_t u_cnt = 0U, rice_k = 11U;
+        uint32_t enc_bytes = super_rice_encode_28(
+            acc->buf, cnt, w->blk_sort_tmp[b], w->blk_rice_tmp[b], &u_cnt, &rice_k
+        );
+        super_writer_commit_rice_locked(w, b, macro_s, u_cnt, rice_k, enc_bytes, w->blk_rice_tmp[b], is_gpu_caller);
     } else {
         size_t rec_bytes = sizeof(SuperRecHeader) + (size_t)cnt * sizeof(uint32_t);
         if (w->blk_bytes[b] + rec_bytes > w->buf_cap_bytes) {
@@ -5584,15 +6477,19 @@ static void super_writer_flush_acc_locked(
         memcpy(dst, &hdr, sizeof(SuperRecHeader));
         memcpy(dst + sizeof(SuperRecHeader), acc->buf, (size_t)cnt * sizeof(uint32_t));
         w->blk_bytes[b] += rec_bytes;
+
+        #pragma omp atomic
+        w->hits_written += (uint64_t)cnt;
     }
 
-    #pragma omp atomic
-    w->hits_written += (uint64_t)cnt;
     acc->count = 0U;
 }
 
+/* Lock-free кодирование Райса: под мьютексом blk_mtx[b] делаем лишь обмен указателями (~10 нс),
+ * сортировка и битовое кодирование 65 535 ударов (~1.8 мс) выполняются полностью без блокировки! */
 static void super_writer_append_hits(
     SuperHitWriter *w,
+    SuperThreadLocalBuf *tl,
     int b,
     uint32_t macro_s,
     const uint32_t *src,
@@ -5600,29 +6497,60 @@ static void super_writer_append_hits(
     int is_gpu_caller
 ) {
     if (n == 0U || b < 0 || b >= w->num_blocks || b == w->ram_blk || macro_s >= SUPER_MACRO_STRIPES || is_cancel_req()) return;
-#ifdef _WIN32
-    EnterCriticalSection(&w->blk_mtx[b]);
-#else
-    pthread_mutex_lock(&w->blk_mtx[b]);
-#endif
+    int can_lockfree = (tl && tl->spare_acc_buf && tl->sort_tmp && tl->rice_tmp) ? 1 : 0;
     size_t slot = (size_t)b * SUPER_MACRO_STRIPES + (size_t)macro_s;
     SuperStripeAcc *acc = &w->acc[slot];
     uint32_t pos = 0U;
+
     while (pos < n) {
+        int need_encode = 0;
+#ifdef _WIN32
+        EnterCriticalSection(&w->blk_mtx[b]);
+#else
+        pthread_mutex_lock(&w->blk_mtx[b]);
+#endif
         uint32_t space = SUPER_ACC_CAP - acc->count;
         uint32_t take  = (n - pos < space) ? (n - pos) : space;
         memcpy(acc->buf + acc->count, src + pos, (size_t)take * sizeof(uint32_t));
         acc->count += take;
         pos        += take;
         if (acc->count == SUPER_ACC_CAP) {
-            super_writer_flush_acc_locked(w, b, macro_s, is_gpu_caller);
+            if (can_lockfree) {
+                uint32_t *full_buf = acc->buf;
+                acc->buf           = tl->spare_acc_buf;
+                tl->spare_acc_buf  = full_buf;
+                acc->count         = 0U;
+                need_encode        = 1;
+            } else {
+                super_writer_flush_acc_locked(w, b, macro_s, is_gpu_caller);
+            }
+        }
+#ifdef _WIN32
+        LeaveCriticalSection(&w->blk_mtx[b]);
+#else
+        pthread_mutex_unlock(&w->blk_mtx[b]);
+#endif
+
+        if (__builtin_expect(need_encode, 0)) {
+            uint32_t u_cnt = 0U, rice_k = 11U;
+            uint32_t enc_bytes = super_rice_encode_28(
+                tl->spare_acc_buf, SUPER_ACC_CAP, tl->sort_tmp, tl->rice_tmp, &u_cnt, &rice_k
+            );
+            if (!is_cancel_req()) {
+#ifdef _WIN32
+                EnterCriticalSection(&w->blk_mtx[b]);
+#else
+                pthread_mutex_lock(&w->blk_mtx[b]);
+#endif
+                super_writer_commit_rice_locked(w, b, macro_s, u_cnt, rice_k, enc_bytes, tl->rice_tmp, is_gpu_caller);
+#ifdef _WIN32
+                LeaveCriticalSection(&w->blk_mtx[b]);
+#else
+                pthread_mutex_unlock(&w->blk_mtx[b]);
+#endif
+            }
         }
     }
-#ifdef _WIN32
-    LeaveCriticalSection(&w->blk_mtx[b]);
-#else
-    pthread_mutex_unlock(&w->blk_mtx[b]);
-#endif
 }
 
 static inline void super_tl_push(
@@ -5633,6 +6561,9 @@ static inline void super_tl_push(
     uint32_t ray,
     int is_gpu_caller
 ) {
+    if (w->crt_enabled && !super_crt_survives(w, b, off_in_blk, (uint8_t)(1U << (ray & 7U)))) {
+        return;
+    }
     uint32_t macro_s   = (uint32_t)(off_in_blk >> SUPER_MACRO_SHIFT);
     uint32_t local_off = (uint32_t)(off_in_blk & SUPER_MACRO_MASK);
     uint32_t packed28  = (local_off << 3) | (ray & 7U);
@@ -5642,7 +6573,7 @@ static inline void super_tl_push(
     uint32_t *arr = tl->buf + slot * SUPER_TL_CAP;
     arr[c++] = packed28;
     if (__builtin_expect(c == SUPER_TL_CAP, 0)) {
-        super_writer_append_hits(w, b, macro_s, arr, c, is_gpu_caller);
+        super_writer_append_hits(w, tl, b, macro_s, arr, c, is_gpu_caller);
         tl->cnt[slot] = 0U;
     } else {
         tl->cnt[slot] = c;
@@ -5657,7 +6588,7 @@ static void super_tl_flush_all(SuperThreadLocalBuf *tl, SuperHitWriter *w, int i
             size_t slot = (size_t)b * SUPER_MACRO_STRIPES + (size_t)ms;
             uint32_t c  = tl->cnt[slot];
             if (c > 0U) {
-                super_writer_append_hits(w, b, ms, tl->buf + slot * SUPER_TL_CAP, c, is_gpu_caller);
+                super_writer_append_hits(w, tl, b, ms, tl->buf + slot * SUPER_TL_CAP, c, is_gpu_caller);
                 tl->cnt[slot] = 0U;
             }
         }
@@ -5701,6 +6632,29 @@ static void super_writer_free_all_mem(SuperHitWriter *w) {
             w->blk_bufs[b] = NULL;
         }
     }
+    if (w->blk_sort_tmp) {
+        for (int b = 0; b < w->num_blocks; b++) {
+            free(w->blk_sort_tmp[b]);
+            w->blk_sort_tmp[b] = NULL;
+        }
+        free(w->blk_sort_tmp);
+        w->blk_sort_tmp = NULL;
+    }
+    if (w->blk_rice_tmp) {
+        for (int b = 0; b < w->num_blocks; b++) {
+            free(w->blk_rice_tmp[b]);
+            w->blk_rice_tmp[b] = NULL;
+        }
+        free(w->blk_rice_tmp);
+        w->blk_rice_tmp = NULL;
+    }
+    free(w->crt_t0); w->crt_t0 = NULL;
+    free(w->crt_t1); w->crt_t1 = NULL;
+    free(w->crt_t2); w->crt_t2 = NULL;
+    free(w->crt_t3); w->crt_t3 = NULL;
+    free(w->crt_t4); w->crt_t4 = NULL;
+    free(w->blk_crt_mod); w->blk_crt_mod = NULL;
+    w->crt_enabled = 0;
     while (w->free_head != NULL) {
         SuperBufNode *bn = w->free_head;
         w->free_head = bn->next;
@@ -5760,7 +6714,17 @@ static void super_writer_cleanup(SuperHitWriter *w, int delete_files) {
     memset(w, 0, sizeof(*w));
 }
 
-static int super_writer_init(SuperHitWriter *w, const char *temp_dir, int num_blocks, int ram_blk, uint64_t blk_len, uint64_t run_tag) {
+static int super_writer_init(
+    SuperHitWriter *w,
+    const char *temp_dir,
+    int num_blocks,
+    int ram_blk,
+    uint64_t blk_len,
+    uint64_t run_tag,
+    const uint64_t *blk_b_start_hi,
+    const uint64_t *blk_b_start_lo,
+    int enable_crt
+) {
     memset(w, 0, sizeof(*w));
     w->num_blocks     = num_blocks;
     w->ram_blk        = ram_blk;
@@ -5779,7 +6743,9 @@ static int super_writer_init(SuperHitWriter *w, const char *temp_dir, int num_bl
     w->blk_bufs   = (uint8_t **)calloc((size_t)num_blocks, sizeof(uint8_t *));
     w->blk_bytes  = (size_t *)calloc((size_t)num_blocks, sizeof(size_t));
     w->blk_is_ovf = (int *)calloc((size_t)num_blocks, sizeof(int));
-    w->acc        = (SuperStripeAcc *)calloc((size_t)num_blocks * SUPER_MACRO_STRIPES, sizeof(SuperStripeAcc));
+    w->acc          = (SuperStripeAcc *)calloc((size_t)num_blocks * SUPER_MACRO_STRIPES, sizeof(SuperStripeAcc));
+    w->blk_sort_tmp = (uint16_t **)calloc((size_t)num_blocks, sizeof(uint16_t *));
+    w->blk_rice_tmp = (uint8_t **)calloc((size_t)num_blocks, sizeof(uint8_t *));
 #ifdef _WIN32
     w->blk_mtx    = (CRITICAL_SECTION *)calloc((size_t)num_blocks, sizeof(CRITICAL_SECTION));
     InitializeCriticalSection(&w->q_mtx);
@@ -5792,7 +6758,7 @@ static int super_writer_init(SuperHitWriter *w, const char *temp_dir, int num_bl
     pthread_cond_init(&w->cv_wr, NULL);
 #endif
 
-    if (!w->file_paths || !w->fps || !w->blk_bufs || !w->blk_bytes || !w->blk_is_ovf || !w->acc || !w->blk_mtx) {
+    if (!w->file_paths || !w->fps || !w->blk_bufs || !w->blk_bytes || !w->blk_is_ovf || !w->acc || !w->blk_sort_tmp || !w->blk_rice_tmp || !w->blk_mtx) {
         super_writer_cleanup(w, 1);
         return -2;
     }
@@ -5816,10 +6782,47 @@ static int super_writer_init(SuperHitWriter *w, const char *temp_dir, int num_bl
         if (!w->fps[b]) { super_writer_cleanup(w, 1); return -7; }
         setvbuf(w->fps[b], NULL, _IONBF, 0);
 
+        w->blk_sort_tmp[b] = (uint16_t *)malloc((size_t)SUPER_ACC_CAP * sizeof(uint16_t));
+        w->blk_rice_tmp[b] = (uint8_t *)malloc((size_t)SUPER_RICE_TMP_BYTES);
+        if (!w->blk_sort_tmp[b] || !w->blk_rice_tmp[b]) { super_writer_cleanup(w, 1); return -2; }
+
         for (uint32_t ms = 0U; ms < SUPER_MACRO_STRIPES; ms++) {
             size_t slot = (size_t)b * SUPER_MACRO_STRIPES + (size_t)ms;
             w->acc[slot].buf = (uint32_t *)malloc((size_t)SUPER_ACC_CAP * sizeof(uint32_t));
             if (!w->acc[slot].buf) { super_writer_cleanup(w, 1); return -2; }
+        }
+    }
+
+    if (enable_crt && blk_b_start_hi && blk_b_start_lo) {
+        static const uint32_t P0[4] = { 7U, 11U, 13U, 17U };
+        static const uint32_t P1[3] = { 19U, 23U, 29U };
+        static const uint32_t P2[3] = { 31U, 37U, 41U };
+        static const uint32_t P3[3] = { 43U, 47U, 53U };
+        static const uint32_t P4[3] = { 59U, 61U, 67U };
+        w->crt_t0      = build_super_crt_tpl(SUPER_CRT_M0, P0, 4);
+        w->crt_t1      = build_super_crt_tpl(SUPER_CRT_M1, P1, 3);
+        w->crt_t2      = build_super_crt_tpl(SUPER_CRT_M2, P2, 3);
+        w->crt_t3      = build_super_crt_tpl(SUPER_CRT_M3, P3, 3);
+        w->crt_t4      = build_super_crt_tpl(SUPER_CRT_M4, P4, 3);
+        w->blk_crt_mod = (uint32_t *)malloc((size_t)num_blocks * 5ULL * sizeof(uint32_t));
+        if (w->crt_t0 && w->crt_t1 && w->crt_t2 && w->crt_t3 && w->crt_t4 && w->blk_crt_mod) {
+            for (int b = 0; b < num_blocks; b++) {
+                uint64_t bhi = blk_b_start_hi[b];
+                uint64_t blo = blk_b_start_lo[b];
+                uint32_t *bm = w->blk_crt_mod + (size_t)b * 5ULL;
+                bm[0] = (uint32_t)mod128_u64_hw(bhi, blo, (uint64_t)SUPER_CRT_M0);
+                bm[1] = (uint32_t)mod128_u64_hw(bhi, blo, (uint64_t)SUPER_CRT_M1);
+                bm[2] = (uint32_t)mod128_u64_hw(bhi, blo, (uint64_t)SUPER_CRT_M2);
+                bm[3] = (uint32_t)mod128_u64_hw(bhi, blo, (uint64_t)SUPER_CRT_M3);
+                bm[4] = (uint32_t)mod128_u64_hw(bhi, blo, (uint64_t)SUPER_CRT_M4);
+            }
+            w->crt_enabled = 1;
+        } else {
+            free(w->crt_t0); free(w->crt_t1); free(w->crt_t2); free(w->crt_t3); free(w->crt_t4);
+            free(w->blk_crt_mod);
+            w->crt_t0 = w->crt_t1 = w->crt_t2 = w->crt_t3 = w->crt_t4 = NULL;
+            w->blk_crt_mod = NULL;
+            w->crt_enabled = 0;
         }
     }
 
@@ -5923,6 +6926,7 @@ typedef struct {
     uint32_t       magic;
     uint32_t       macro_s;
     uint32_t       hit_count;
+    uint32_t       rice_k;
     const uint8_t *payload;
 } ApplyPacket;
 
@@ -5971,7 +6975,56 @@ static void apply_packet_range(
         uint32_t hit_cnt    = pkts[pi].hit_count;
         const uint8_t *pay  = pkts[pi].payload;
 
-        if (__builtin_expect(magic == SUPER_REC_MAGIC_DENSE, 1)) {
+        if (__builtin_expect(magic == SUPER_REC_MAGIC_RICE, 1)) {
+            uint32_t rk           = pkts[pi].rice_k;
+            const uint32_t r_mask = (1U << rk) - 1U;
+            size_t rpos           = 8;
+            uint64_t bitbuf       = super_load_u64_unaligned(pay);
+            uint32_t avail        = 64U;
+            uint32_t prev_v       = 0U;
+
+            for (uint32_t k = 0U; k < hit_cnt; k++) {
+                uint32_t q = 0U;
+                while (__builtin_expect(bitbuf == 0ULL, 0)) {
+                    q     += avail;
+                    bitbuf = super_load_u64_unaligned(pay + rpos);
+                    rpos  += 8;
+                    avail  = 64U;
+                }
+                uint32_t tz = (uint32_t)__builtin_ctzll(bitbuf);
+                q += tz;
+                uint32_t sh1 = tz + 1U;
+                if (__builtin_expect(sh1 < 64U, 1)) {
+                    bitbuf >>= sh1;
+                    avail   -= sh1;
+                } else {
+                    bitbuf = super_load_u64_unaligned(pay + rpos);
+                    rpos  += 8;
+                    avail  = 64U;
+                }
+                uint32_t r;
+                if (__builtin_expect(avail >= rk, 1)) {
+                    r       = (uint32_t)bitbuf & r_mask;
+                    bitbuf >>= rk;
+                    avail   -= rk;
+                } else {
+                    uint64_t next_w = super_load_u64_unaligned(pay + rpos);
+                    rpos += 8;
+                    uint32_t rem_k = rk - avail;
+                    r      = (uint32_t)(bitbuf | (next_w << avail)) & r_mask;
+                    bitbuf = next_w >> rem_k;
+                    avail  = 64U - rem_k;
+                }
+                uint32_t delta   = (q << rk) | r;
+                uint32_t v       = (k == 0U) ? delta : (prev_v + delta + 1U);
+                prev_v           = v;
+                uint64_t byte_id = macro_base | (uint64_t)(v >> 3);
+                uint8_t  mask    = (uint8_t)(1U << (v & 7U));
+                if (__builtin_expect(byte_id < bl_actual, 1)) {
+                    hit_ring_push(&hring, win_bits, byte_id, mask);
+                }
+            }
+        } else if (magic == SUPER_REC_MAGIC_DENSE) {
             const uint16_t *bcnts = (const uint16_t *)pay;
             const uint16_t *rels  = (const uint16_t *)(pay + (size_t)SUPER_SUB_BUCKETS * sizeof(uint16_t));
             uint32_t pos = 0U;
@@ -6115,8 +7168,22 @@ static void super_apply_job_exec(SuperApplyJob *job) {
                 err = -8;
                 break;
             }
+            size_t hdr_extra     = 0;
             size_t payload_bytes = 0;
-            if (hdr.magic == SUPER_REC_MAGIC_DENSE) {
+            uint32_t rice_k      = 0U;
+            if (hdr.magic == SUPER_REC_MAGIC_RICE) {
+                if (pos + sizeof(SuperRecHeader) + sizeof(SuperRiceHeader) > filled) break;
+                SuperRiceHeader rh;
+                memcpy(&rh, buf + pos + sizeof(SuperRecHeader), sizeof(SuperRiceHeader));
+                if (rh.rice_k < 4U || rh.rice_k > 20U || rh.payload_bytes < 8U ||
+                    rh.payload_bytes > SUPER_RICE_TMP_BYTES || (rh.payload_bytes & 7U) != 0U) {
+                    err = -8;
+                    break;
+                }
+                hdr_extra     = sizeof(SuperRiceHeader);
+                payload_bytes = (size_t)rh.payload_bytes;
+                rice_k        = rh.rice_k;
+            } else if (hdr.magic == SUPER_REC_MAGIC_DENSE) {
                 payload_bytes = (size_t)SUPER_SUB_BUCKETS * sizeof(uint16_t) + (size_t)hdr.hit_count * sizeof(uint16_t);
             } else if (hdr.magic == SUPER_REC_MAGIC_SPARSE) {
                 payload_bytes = (size_t)hdr.hit_count * sizeof(uint32_t);
@@ -6124,13 +7191,14 @@ static void super_apply_job_exec(SuperApplyJob *job) {
                 err = -8;
                 break;
             }
-            size_t rec_total = sizeof(SuperRecHeader) + payload_bytes;
+            size_t rec_total = sizeof(SuperRecHeader) + hdr_extra + payload_bytes;
             if (pos + rec_total > filled) break;
 
             pkts[n_pkts].magic     = hdr.magic;
             pkts[n_pkts].macro_s   = hdr.macro_s;
             pkts[n_pkts].hit_count = hdr.hit_count;
-            pkts[n_pkts].payload   = buf + pos + sizeof(SuperRecHeader);
+            pkts[n_pkts].rice_k    = rice_k;
+            pkts[n_pkts].payload   = buf + pos + sizeof(SuperRecHeader) + hdr_extra;
             total_hits += (uint64_t)hdr.hit_count;
             n_pkts++;
             pos += rec_total;
@@ -6259,18 +7327,26 @@ static void super_apply_job_join(SuperApplyJob *job) {
 #endif
 }
 
-/* Фоновая задача GPU для Прохода 1 Супер-окна (неблокирующая очередь записи, 0 делений, Ctrl+C) */
+/* Фоновая задача GPU для Прохода 1 Супер-окна (3-поточный обработчик попаданий + неблокирующая очередь) */
+#define SUPER_GPU_CB_WORKERS 3
+
+struct SuperGpuJob_s;
 typedef struct {
+    struct SuperGpuJob_s *job;
+    int                   wid;
+} SuperGpuHelperArg;
+
+typedef struct SuperGpuJob_s {
     uint8_t             *win_bits0;
     SuperHitWriter      *writer;
-    SuperThreadLocalBuf  tl_buf;
-    HitPrefetchRing      hring0;
+    SuperThreadLocalBuf  tl_bufs[SUPER_GPU_CB_WORKERS];
+    HitPrefetchRing      hrings[SUPER_GPU_CB_WORKERS];
+    uint64_t            *act_blks[SUPER_GPU_CB_WORKERS];
     uint64_t             bl_single;
     uint64_t             inv_bl;
     const uint64_t      *blk_lens;
     int                  num_blocks;
     int                  ram_blk;
-    uint64_t            *act_by_blk;
     uint64_t             cur_b_hi;
     uint64_t             cur_b_lo;
     uint64_t             super_bl;
@@ -6287,22 +7363,51 @@ typedef struct {
     volatile uint64_t    live_waves;
     volatile uint32_t    live_pct_x10;
     volatile int         done;
+
+    /* 2 постоянных потока-помощника для параллельной обработки пакетов попаданий с GPU */
+    const uint64_t      *cb_hits;
+    uint32_t             cb_start[SUPER_GPU_CB_WORKERS];
+    uint32_t             cb_end[SUPER_GPU_CB_WORKERS];
+    uint64_t             cb_epoch;
+    int                  cb_done_cnt;
+    int                  cb_stop;
+    int                  n_helpers;
+    SuperGpuHelperArg    helper_args[SUPER_GPU_CB_WORKERS - 1];
 #ifdef _WIN32
+    CRITICAL_SECTION     cb_mtx;
+    CONDITION_VARIABLE   cb_cv_work;
+    CONDITION_VARIABLE   cb_cv_done;
+    HANDLE               helper_handles[SUPER_GPU_CB_WORKERS - 1];
     HANDLE               thread_handle;
 #else
+    pthread_mutex_t      cb_mtx;
+    pthread_cond_t       cb_cv_work;
+    pthread_cond_t       cb_cv_done;
+    pthread_t            helper_handles[SUPER_GPU_CB_WORKERS - 1];
     pthread_t            thread_handle;
 #endif
 } SuperGpuJob;
 
-static int super_gpu_hit_callback(const uint64_t *packed_hits, uint32_t count, void *user_ctx) {
-    if (is_cancel_req()) return WAVE_ERR_CANCELLED;
-    SuperGpuJob *job      = (SuperGpuJob *)user_ctx;
-    uint64_t bl           = job->bl_single;
-    uint64_t inv_bl       = job->inv_bl;
-    int      n_blk        = job->num_blocks;
-    const uint64_t *blens = job->blk_lens;
+static void super_gpu_process_hit_slice(
+    SuperGpuJob *job,
+    int wid,
+    const uint64_t *packed_hits,
+    uint32_t s_begin,
+    uint32_t s_end
+) {
+    uint64_t bl                = job->bl_single;
+    uint64_t inv_bl            = job->inv_bl;
+    int      n_blk             = job->num_blocks;
+    int      ram_blk           = job->ram_blk;
+    const uint64_t *blens      = job->blk_lens;
+    uint64_t *act_blk          = job->act_blks[wid];
+    SuperThreadLocalBuf *tl    = &job->tl_bufs[wid];
+    HitPrefetchRing     *hring = &job->hrings[wid];
+    SuperHitWriter      *wr    = job->writer;
+    uint8_t             *wbits = job->win_bits0;
+    int crt_on                 = wr->crt_enabled;
 
-    for (uint32_t i = 0U; i < count; i++) {
+    for (uint32_t i = s_begin; i < s_end; i++) {
         uint64_t pk  = packed_hits[i];
         uint64_t j   = pk >> 3;
         uint32_t ray = (uint32_t)(pk & 7ULL);
@@ -6310,13 +7415,145 @@ static int super_gpu_hit_callback(const uint64_t *packed_hits, uint32_t count, v
         super_divmod_bl(j, bl, inv_bl, &b, &off);
         if (__builtin_expect((int)b >= n_blk || off >= blens[b], 0)) continue;
 
-        job->act_by_blk[b]++;
-        if ((int)b == job->ram_blk) {
-            hit_ring_push(&job->hring0, job->win_bits0, off, (uint8_t)(1U << ray));
+        act_blk[b]++;
+        if ((int)b == ram_blk) {
+            uint8_t m = (uint8_t)(1U << ray);
+            if (!crt_on || super_crt_survives(wr, (int)b, off, m)) {
+                hit_ring_push(hring, wbits, off, m);
+            }
         } else {
-            super_tl_push(&job->tl_buf, job->writer, (int)b, off, ray, 1);
+            super_tl_push(tl, wr, (int)b, off, ray, 1);
         }
     }
+}
+
+static void super_gpu_helper_loop(SuperGpuHelperArg *arg) {
+    SuperGpuJob *job = arg->job;
+    int wid          = arg->wid;
+    uint64_t my_ep   = 0ULL;
+
+    while (1) {
+#ifdef _WIN32
+        EnterCriticalSection(&job->cb_mtx);
+        while (job->cb_epoch == my_ep && !job->cb_stop) {
+            SleepConditionVariableCS(&job->cb_cv_work, &job->cb_mtx, INFINITE);
+        }
+        if (job->cb_stop) {
+            LeaveCriticalSection(&job->cb_mtx);
+            break;
+        }
+        my_ep = job->cb_epoch;
+        const uint64_t *hits = job->cb_hits;
+        uint32_t s_beg = job->cb_start[wid];
+        uint32_t s_end = job->cb_end[wid];
+        LeaveCriticalSection(&job->cb_mtx);
+
+        if (s_beg < s_end && !is_cancel_req()) {
+            super_gpu_process_hit_slice(job, wid, hits, s_beg, s_end);
+        }
+
+        EnterCriticalSection(&job->cb_mtx);
+        job->cb_done_cnt++;
+        if (job->cb_done_cnt >= job->n_helpers) {
+            WakeConditionVariable(&job->cb_cv_done);
+        }
+        LeaveCriticalSection(&job->cb_mtx);
+#else
+        pthread_mutex_lock(&job->cb_mtx);
+        while (job->cb_epoch == my_ep && !job->cb_stop) {
+            pthread_cond_wait(&job->cb_cv_work, &job->cb_mtx);
+        }
+        if (job->cb_stop) {
+            pthread_mutex_unlock(&job->cb_mtx);
+            break;
+        }
+        my_ep = job->cb_epoch;
+        const uint64_t *hits = job->cb_hits;
+        uint32_t s_beg = job->cb_start[wid];
+        uint32_t s_end = job->cb_end[wid];
+        pthread_mutex_unlock(&job->cb_mtx);
+
+        if (s_beg < s_end && !is_cancel_req()) {
+            super_gpu_process_hit_slice(job, wid, hits, s_beg, s_end);
+        }
+
+        pthread_mutex_lock(&job->cb_mtx);
+        job->cb_done_cnt++;
+        if (job->cb_done_cnt >= job->n_helpers) {
+            pthread_cond_signal(&job->cb_cv_done);
+        }
+        pthread_mutex_unlock(&job->cb_mtx);
+#endif
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI win_super_gpu_helper_proc(LPVOID arg) { super_gpu_helper_loop((SuperGpuHelperArg *)arg); return 0; }
+#else
+static void *posix_super_gpu_helper_proc(void *arg) { super_gpu_helper_loop((SuperGpuHelperArg *)arg); return NULL; }
+#endif
+
+static int super_gpu_hit_callback(const uint64_t *packed_hits, uint32_t count, void *user_ctx) {
+    if (is_cancel_req()) return WAVE_ERR_CANCELLED;
+    SuperGpuJob *job = (SuperGpuJob *)user_ctx;
+
+    if (job->n_helpers > 0 && count >= 24576U) {
+        int tot_w      = 1 + job->n_helpers;
+        uint32_t chunk = (count + (uint32_t)tot_w - 1U) / (uint32_t)tot_w;
+        uint32_t s0_end = chunk;
+        if (s0_end > count) s0_end = count;
+
+#ifdef _WIN32
+        EnterCriticalSection(&job->cb_mtx);
+        job->cb_hits     = packed_hits;
+        job->cb_done_cnt = 0;
+        for (int h = 0; h < job->n_helpers; h++) {
+            uint32_t sb = (uint32_t)(h + 1) * chunk;
+            uint32_t se = sb + chunk;
+            if (sb > count) sb = count;
+            if (se > count) se = count;
+            job->cb_start[h + 1] = sb;
+            job->cb_end[h + 1]   = se;
+        }
+        job->cb_epoch++;
+        WakeAllConditionVariable(&job->cb_cv_work);
+        LeaveCriticalSection(&job->cb_mtx);
+
+        super_gpu_process_hit_slice(job, 0, packed_hits, 0U, s0_end);
+
+        EnterCriticalSection(&job->cb_mtx);
+        while (job->cb_done_cnt < job->n_helpers) {
+            SleepConditionVariableCS(&job->cb_cv_done, &job->cb_mtx, INFINITE);
+        }
+        LeaveCriticalSection(&job->cb_mtx);
+#else
+        pthread_mutex_lock(&job->cb_mtx);
+        job->cb_hits     = packed_hits;
+        job->cb_done_cnt = 0;
+        for (int h = 0; h < job->n_helpers; h++) {
+            uint32_t sb = (uint32_t)(h + 1) * chunk;
+            uint32_t se = sb + chunk;
+            if (sb > count) sb = count;
+            if (se > count) se = count;
+            job->cb_start[h + 1] = sb;
+            job->cb_end[h + 1]   = se;
+        }
+        job->cb_epoch++;
+        pthread_cond_broadcast(&job->cb_cv_work);
+        pthread_mutex_unlock(&job->cb_mtx);
+
+        super_gpu_process_hit_slice(job, 0, packed_hits, 0U, s0_end);
+
+        pthread_mutex_lock(&job->cb_mtx);
+        while (job->cb_done_cnt < job->n_helpers) {
+            pthread_cond_wait(&job->cb_cv_done, &job->cb_mtx);
+        }
+        pthread_mutex_unlock(&job->cb_mtx);
+#endif
+    } else {
+        super_gpu_process_hit_slice(job, 0, packed_hits, 0U, count);
+    }
+
     if (is_cancel_req()) return WAVE_ERR_CANCELLED;
     return (__atomic_load_n(&job->writer->write_err, __ATOMIC_RELAXED) != 0) ? -1 : 0;
 }
@@ -6325,6 +7562,50 @@ static void super_gpu_job_exec(SuperGpuJob *job) {
 #ifdef _OPENMP
     double t0 = omp_get_wtime();
 #endif
+    job->cb_epoch    = 0ULL;
+    job->cb_done_cnt = 0;
+    job->cb_stop     = 0;
+    job->n_helpers   = 0;
+#ifdef _WIN32
+    InitializeCriticalSection(&job->cb_mtx);
+    InitializeConditionVariable(&job->cb_cv_work);
+    InitializeConditionVariable(&job->cb_cv_done);
+#else
+    pthread_mutex_init(&job->cb_mtx, NULL);
+    pthread_cond_init(&job->cb_cv_work, NULL);
+    pthread_cond_init(&job->cb_cv_done, NULL);
+#endif
+
+    for (int h = 0; h < SUPER_GPU_CB_WORKERS - 1; h++) {
+        int wid = h + 1;
+        job->act_blks[wid] = (uint64_t *)calloc((size_t)job->num_blocks, sizeof(uint64_t));
+        if (!job->act_blks[wid] || super_tl_alloc(&job->tl_bufs[wid], job->num_blocks) != 0) {
+            free(job->act_blks[wid]); job->act_blks[wid] = NULL;
+            super_tl_free(&job->tl_bufs[wid]);
+            break;
+        }
+        job->helper_args[h].job = job;
+        job->helper_args[h].wid = wid;
+#ifdef _WIN32
+        job->helper_handles[h] = CreateThread(NULL, 0, win_super_gpu_helper_proc, &job->helper_args[h], 0, NULL);
+        if (job->helper_handles[h] != NULL) {
+            job->n_helpers++;
+        } else {
+            free(job->act_blks[wid]); job->act_blks[wid] = NULL;
+            super_tl_free(&job->tl_bufs[wid]);
+            break;
+        }
+#else
+        if (pthread_create(&job->helper_handles[h], NULL, posix_super_gpu_helper_proc, &job->helper_args[h]) == 0) {
+            job->n_helpers++;
+        } else {
+            free(job->act_blks[wid]); job->act_blks[wid] = NULL;
+            super_tl_free(&job->tl_bufs[wid]);
+            break;
+        }
+#endif
+    }
+
     if (g_gpu_reset_cancel && !is_cancel_req()) g_gpu_reset_cancel();
     job->rc = g_gpu_run_super_m30(
         super_gpu_hit_callback, job,
@@ -6334,10 +7615,53 @@ static void super_gpu_job_exec(SuperGpuJob *job) {
         &job->live_waves, &job->live_pct_x10,
         &job->k1_sec, &job->k2_sec, &job->k3_sec
     );
-    if (!is_cancel_req()) {
-        hit_ring_flush(&job->hring0, job->win_bits0);
-        super_tl_flush_all(&job->tl_buf, job->writer, 1);
+
+    if (job->n_helpers > 0) {
+#ifdef _WIN32
+        EnterCriticalSection(&job->cb_mtx);
+        job->cb_stop = 1;
+        WakeAllConditionVariable(&job->cb_cv_work);
+        LeaveCriticalSection(&job->cb_mtx);
+        for (int h = 0; h < job->n_helpers; h++) {
+            WaitForSingleObject(job->helper_handles[h], INFINITE);
+            CloseHandle(job->helper_handles[h]);
+            job->helper_handles[h] = NULL;
+        }
+#else
+        pthread_mutex_lock(&job->cb_mtx);
+        job->cb_stop = 1;
+        pthread_cond_broadcast(&job->cb_cv_work);
+        pthread_mutex_unlock(&job->cb_mtx);
+        for (int h = 0; h < job->n_helpers; h++) {
+            pthread_join(job->helper_handles[h], NULL);
+        }
+#endif
     }
+
+    int tot_w = 1 + job->n_helpers;
+    for (int wid = 0; wid < tot_w; wid++) {
+        if (!is_cancel_req()) {
+            hit_ring_flush(&job->hrings[wid], job->win_bits0);
+            super_tl_flush_all(&job->tl_bufs[wid], job->writer, 1);
+        }
+        super_tl_free(&job->tl_bufs[wid]);
+        if (wid > 0 && job->act_blks[wid]) {
+            for (int b = 0; b < job->num_blocks; b++) {
+                job->act_blks[0][b] += job->act_blks[wid][b];
+            }
+            free(job->act_blks[wid]);
+            job->act_blks[wid] = NULL;
+        }
+    }
+
+#ifdef _WIN32
+    DeleteCriticalSection(&job->cb_mtx);
+#else
+    pthread_mutex_destroy(&job->cb_mtx);
+    pthread_cond_destroy(&job->cb_cv_work);
+    pthread_cond_destroy(&job->cb_cv_done);
+#endif
+
 #ifdef _OPENMP
     job->elapsed_sec = omp_get_wtime() - t0;
 #endif
@@ -6363,6 +7687,189 @@ typedef void (*SuperBlockDoneCb)(
     double   blk_sec,
     double   pass1_sec
 );
+
+#if WAVE_HAS_R0_TAYLOR
+/* Ускоренный Проход 1 Супер-окна через R0 < L_super + кусочный Тейлор по X0:
+ *   - p > L_super (одиночное попадание): 1 сравнение r0 < L_super (4x-8x быстрее AVX2)
+ *   - 5*W_super <= p <= L_super (мульти-хит): шаг 2*p только по нечётным (~1.3x быстрее AVX2) */
+static void sieve_super_p1_r0_taylor_mod30(
+    const uint8_t **io_p_cur,
+    const uint8_t *p_end,
+    uint64_t *io_p,
+    uint8_t *win_bits,
+    SuperThreadLocalBuf *tl_buf,
+    SuperHitWriter *writer,
+    HitPrefetchRing *hring0,
+    uint64_t *l_act_blk,
+    uint64_t b0_hi,
+    uint64_t b0_lo,
+    uint64_t W_super,
+    uint64_t blk_len,
+    uint64_t inv_bl,
+    const uint64_t *blk_lens,
+    int K,
+    int ram_blk,
+    uint64_t p_lin_min,
+    uint64_t p_r0_max,
+    uint64_t *io_sw
+) {
+    const uint8_t *p_cur = *io_p_cur;
+    uint64_t p = *io_p;
+    uint64_t l_sw = 0ULL;
+
+    const u128 cur_x0     = u128_make(b0_hi, b0_lo) * (u128)30ULL;
+    const uint64_t x0_lo  = (uint64_t)cur_x0;
+    const uint64_t L_sup  = W_super * 30ULL;
+    const u128 X_SH24     = cur_x0 << 24;
+    const u128 X_SH32     = (cur_x0 < ((u128)1ULL << 96)) ? (cur_x0 << 32) : (u128)0;
+
+    uint64_t p_mid = 0ULL, p_lim = 0ULL;
+    uint64_t q_mid_p1 = 0ULL, f_mid = 0ULL, S1 = 0ULL, S2 = 0ULL;
+    int mode_lin = 0;
+    int mode_single = 0;
+
+    while (p_cur + 12 <= p_end) {
+        if (__builtin_expect(p >= p_lim, 0)) {
+            if (p >= p_r0_max) break;
+            p_mid = p + CPU_TAYLOR_HALF_W;
+            p_lim = p_mid + CPU_TAYLOR_HALF_W - CPU_TAYLOR_GUARD;
+            u128 pm = (u128)p_mid;
+            u128 qm = cur_x0 / pm;
+            u128 rm = cur_x0 - qm * pm;
+            q_mid_p1    = (uint64_t)qm + 1ULL;
+            mode_single = (p > L_sup) ? 1 : 0;
+            if (p >= p_lin_min) {
+                mode_lin = 1;
+                f_mid    = (uint64_t)((rm << 32) / pm);
+                S1       = (uint64_t)(X_SH32 / (pm * pm));
+                S2       = 0ULL;
+            } else {
+                mode_lin = 0;
+                f_mid    = (uint64_t)((rm << 24) / pm);
+                S1       = (uint64_t)(X_SH24 / (pm * pm));
+                S2       = compute_taylor_s2_sh24_cpu(cur_x0, p_mid);
+            }
+        }
+
+        const uint8_t *save_cur = p_cur;
+        uint64_t save_p = p;
+        uint64_t pv[4];
+        for (int k = 0; k < 4; k++) {
+            uint8_t b_raw = *p_cur++;
+            if (__builtin_expect(b_raw < 255, 1)) {
+                p += ((uint64_t)b_raw << 1);
+            } else {
+                uint64_t hg = (uint64_t)p_cur[0] | ((uint64_t)p_cur[1] << 8);
+                p_cur += 2;
+                p += (hg << 1);
+            }
+            pv[k] = p;
+        }
+        if (__builtin_expect(pv[3] > p_r0_max, 0)) {
+            p_cur = save_cur;
+            p     = save_p;
+            break;
+        }
+
+        __builtin_prefetch(p_cur + 256, 0, 1);
+        l_sw += 4ULL;
+
+        if (mode_single) {
+            if (mode_lin) {
+                for (int k = 0; k < 4; k++) {
+                    uint64_t pk  = pv[k];
+                    int64_t  d   = (int64_t)(pk - p_mid);
+                    int64_t  num = (int64_t)f_mid - d * (int64_t)S1;
+                    uint64_t qk  = q_mid_p1 + (uint64_t)(num >> 32);
+                    int64_t  r0  = (int64_t)(qk * pk - x0_lo);
+                    if (r0 <= 0) r0 += (int64_t)pk;
+                    else if ((uint64_t)r0 > pk) r0 -= (int64_t)pk;
+                    if (__builtin_expect((uint64_t)r0 < L_sup, 0)) {
+                        uint64_t r = (uint64_t)r0;
+                        if (r & 1ULL) {
+                            uint64_t j = mulhi_u64_cpu(r, 0x8888888888888889ULL) >> 4;
+                            int ray = (int)MOD30_TO_BIT[r - j * 30ULL];
+                            if (ray >= 0) {
+                                uint64_t b_id, off;
+                                super_divmod_bl(j, blk_len, inv_bl, &b_id, &off);
+                                if ((int)b_id < K && off < blk_lens[b_id]) {
+                                    if (l_act_blk) l_act_blk[b_id]++;
+                                    if ((int)b_id == ram_blk) { uint8_t _m = (uint8_t)(1U << ray); if (!writer->crt_enabled || super_crt_survives(writer, (int)b_id, off, _m)) hit_ring_push(hring0, win_bits, off, _m); }
+                                    else if (tl_buf && tl_buf->buf) super_tl_push(tl_buf, writer, (int)b_id, off, (uint32_t)ray, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int k = 0; k < 4; k++) {
+                    uint64_t pk   = pv[k];
+                    int64_t  d    = (int64_t)(pk - p_mid);
+                    uint64_t quad = mulhi_u64_cpu((uint64_t)(d * d), S2);
+                    int64_t  num  = (int64_t)f_mid - d * (int64_t)S1 + (int64_t)quad;
+                    uint64_t qk   = q_mid_p1 + (uint64_t)(num >> 24);
+                    int64_t  r0   = (int64_t)(qk * pk - x0_lo);
+                    if (r0 <= 0) r0 += (int64_t)pk;
+                    else if ((uint64_t)r0 > pk) r0 -= (int64_t)pk;
+                    if (__builtin_expect((uint64_t)r0 < L_sup, 0)) {
+                        uint64_t r = (uint64_t)r0;
+                        if (r & 1ULL) {
+                            uint64_t j = mulhi_u64_cpu(r, 0x8888888888888889ULL) >> 4;
+                            int ray = (int)MOD30_TO_BIT[r - j * 30ULL];
+                            if (ray >= 0) {
+                                uint64_t b_id, off;
+                                super_divmod_bl(j, blk_len, inv_bl, &b_id, &off);
+                                if ((int)b_id < K && off < blk_lens[b_id]) {
+                                    if (l_act_blk) l_act_blk[b_id]++;
+                                    if ((int)b_id == ram_blk) { uint8_t _m = (uint8_t)(1U << ray); if (!writer->crt_enabled || super_crt_survives(writer, (int)b_id, off, _m)) hit_ring_push(hring0, win_bits, off, _m); }
+                                    else if (tl_buf && tl_buf->buf) super_tl_push(tl_buf, writer, (int)b_id, off, (uint32_t)ray, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int k = 0; k < 4; k++) {
+                uint64_t pk = pv[k];
+                int64_t  d  = (int64_t)(pk - p_mid);
+                uint64_t qk;
+                if (mode_lin) {
+                    int64_t num = (int64_t)f_mid - d * (int64_t)S1;
+                    qk = q_mid_p1 + (uint64_t)(num >> 32);
+                } else {
+                    uint64_t quad = mulhi_u64_cpu((uint64_t)(d * d), S2);
+                    int64_t  num  = (int64_t)f_mid - d * (int64_t)S1 + (int64_t)quad;
+                    qk = q_mid_p1 + (uint64_t)(num >> 24);
+                }
+                int64_t r0 = (int64_t)(qk * pk - x0_lo);
+                if (r0 <= 0) r0 += (int64_t)pk;
+                else if ((uint64_t)r0 > pk) r0 -= (int64_t)pk;
+                uint64_t r = (uint64_t)r0;
+                if ((r & 1ULL) == 0ULL) r += pk;
+                uint64_t p2 = pk << 1;
+                for (; r < L_sup; r += p2) {
+                    uint64_t j = mulhi_u64_cpu(r, 0x8888888888888889ULL) >> 4;
+                    int ray = (int)MOD30_TO_BIT[r - j * 30ULL];
+                    if (ray >= 0) {
+                        uint64_t b_id, off;
+                        super_divmod_bl(j, blk_len, inv_bl, &b_id, &off);
+                        if ((int)b_id < K && off < blk_lens[b_id]) {
+                            if (l_act_blk) l_act_blk[b_id]++;
+                            if ((int)b_id == ram_blk) { uint8_t _m = (uint8_t)(1U << ray); if (!writer->crt_enabled || super_crt_survives(writer, (int)b_id, off, _m)) hit_ring_push(hring0, win_bits, off, _m); }
+                            else if (tl_buf && tl_buf->buf) super_tl_push(tl_buf, writer, (int)b_id, off, (uint32_t)ray, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    *io_p_cur = p_cur;
+    *io_p     = p;
+    *io_sw   += l_sw;
+}
+#endif
 
 #if WAVE_X86_RUNTIME_DISPATCH
 __attribute__((target("avx2")))
@@ -6482,8 +7989,8 @@ static void sieve_super_p1_avx2_mod30(
                             super_divmod_bl(j, blk_len, inv_bl, &b_id, &off);
                             if ((int)b_id < K && off < blk_lens[b_id]) {
                                 if (l_act_blk) l_act_blk[b_id]++;
-                                if ((int)b_id == ram_blk) hit_ring_push(hring0, win_bits, off, (uint8_t)(1U << r));
-                                else if (tl_buf->buf) super_tl_push(tl_buf, writer, (int)b_id, off, (uint32_t)r, 0);
+                                if ((int)b_id == ram_blk) { uint8_t _m = (uint8_t)(1U << r); if (!writer->crt_enabled || super_crt_survives(writer, (int)b_id, off, _m)) hit_ring_push(hring0, win_bits, off, _m); }
+                                else if (tl_buf && tl_buf->buf) super_tl_push(tl_buf, writer, (int)b_id, off, (uint32_t)r, 0);
                             }
                         }
                     }
@@ -6827,7 +8334,8 @@ EXPORT int64_t sieve_super_window_ex_c(
     /* ========================================================================
      * ПРОХОД 1: Единый прогон волн p > eff_split_p (CPU L3 || GPU L4 || 2B Writer)
      * ======================================================================== */
-    int w_rc = super_writer_init(&writer, temp_dir, K, ram_blk, blk_len, run_tag);
+    int use_crt_prefilter = (sm_pool.max_p >= 67ULL && (b0_hi != 0ULL || b0_lo >= 200ULL)) ? 1 : 0;
+    int w_rc = super_writer_init(&writer, temp_dir, K, ram_blk, blk_len, run_tag, out_blk_b_start_hi, out_blk_b_start_lo, use_crt_prefilter);
     if (w_rc != 0) {
         leave_c_work();
         free(super_act_by_blk); free(gpu_act_by_blk);
@@ -6863,7 +8371,7 @@ EXPORT int64_t sieve_super_window_ex_c(
             double max_err  = b0_double * half_w * half_w * half_w / p_lo_4;
             double s2_ratio = b0_double * 16777216.0 / p_lo_3;
             double ds1_max  = half_w * b0_double * 16777216.0 / p_lo_2;
-            if (max_err < 0.35 && s2_ratio < 0.90 && ds1_max < 1e18 && super_tl_alloc(&sgpu.tl_buf, K) == 0) {
+            if (max_err < 0.35 && s2_ratio < 0.90 && ds1_max < 1e18 && super_tl_alloc(&sgpu.tl_bufs[0], K) == 0) {
                 sgpu.win_bits0    = win_bits;
                 sgpu.writer       = &writer;
                 sgpu.bl_single    = blk_len;
@@ -6871,7 +8379,7 @@ EXPORT int64_t sieve_super_window_ex_c(
                 sgpu.blk_lens     = blk_lens;
                 sgpu.num_blocks   = K;
                 sgpu.ram_blk      = ram_blk;
-                sgpu.act_by_blk   = gpu_act_by_blk;
+                sgpu.act_blks[0]  = gpu_act_by_blk;
                 sgpu.cur_b_hi     = b0_hi;
                 sgpu.cur_b_lo     = b0_lo;
                 sgpu.super_bl     = W_super;
@@ -6881,10 +8389,10 @@ EXPORT int64_t sieve_super_window_ex_c(
 #ifdef _WIN32
                 sgpu.thread_handle = CreateThread(NULL, 0, win_super_gpu_proc, &sgpu, 0, NULL);
                 if (sgpu.thread_handle != NULL) sgpu_started = 1;
-                else super_tl_free(&sgpu.tl_buf);
+                else super_tl_free(&sgpu.tl_bufs[0]);
 #else
                 if (pthread_create(&sgpu.thread_handle, NULL, posix_super_gpu_proc, &sgpu) == 0) sgpu_started = 1;
-                else super_tl_free(&sgpu.tl_buf);
+                else super_tl_free(&sgpu.tl_bufs[0]);
 #endif
                 if (sgpu_started) {
                     tail_min_p   = cand_tail_p;
@@ -6923,6 +8431,13 @@ EXPORT int64_t sieve_super_window_ex_c(
     if (p_avx_min0 <= eff_split_p) p_avx_min0 = eff_split_p + 1ULL;
     uint64_t p_avx_max0 = (p_safe0 < cpu_p1_limit) ? p_safe0 : cpu_p1_limit;
     if (p_avx_max0 > (1ULL << 50)) p_avx_max0 = (1ULL << 50);
+    uint64_t p1_r0_quad_min = UINT64_MAX, p1_r0_lin_min = UINT64_MAX, p1_r0_max = 0ULL;
+#if WAVE_HAS_R0_TAYLOR
+    compute_r0_taylor_bounds_cpu(
+        b0_hi, b0_lo, b0_double, W_super, eff_split_p, p_safe0, cpu_p1_limit, 1,
+        &p1_r0_quad_min, &p1_r0_lin_min, &p1_r0_max
+    );
+#endif
 
     uint64_t p1_last_pct10 = 0ULL;
     (void)p1_last_pct10;
@@ -6944,6 +8459,15 @@ EXPORT int64_t sieve_super_window_ex_c(
         reader.slots[0].data = rbuf0;
         reader.slots[1].data = rbuf1;
         async_reader_start(&reader);
+
+        /* Выделяем потоковые буферы 1 раз на весь Проход 1 (вместо 36 500 аллокаций по 20 МиБ!) */
+        SuperThreadLocalBuf *p1_tl_bufs = (SuperThreadLocalBuf *)calloc((size_t)n_threads, sizeof(SuperThreadLocalBuf));
+        uint64_t            *p1_act_all = (uint64_t *)calloc((size_t)n_threads * (size_t)K, sizeof(uint64_t));
+        if (p1_tl_bufs) {
+            for (int ti = 0; ti < n_threads; ti++) {
+                super_tl_alloc(&p1_tl_bufs[ti], K);
+            }
+        }
 
         uint64_t cur_p_base = 3ULL;
         uint64_t p1_bytes_done = 0ULL;
@@ -7053,14 +8577,18 @@ EXPORT int64_t sieve_super_window_ex_c(
                 };
                 uint64_t c_sw = 0ULL;
 #ifdef _OPENMP
-                #pragma omp parallel num_threads(active_threads) if(active_threads > 1)
+                #pragma omp parallel num_threads(active_threads) reduction(+:c_sw) if(active_threads > 1)
 #endif
                 {
-                    SuperThreadLocalBuf tl_buf;
-                    super_tl_alloc(&tl_buf, K);
+#ifdef _OPENMP
+                    int tid = omp_get_thread_num();
+#else
+                    int tid = 0;
+#endif
+                    SuperThreadLocalBuf *tl_ptr = (p1_tl_bufs && tid < n_threads) ? &p1_tl_bufs[tid] : NULL;
                     HitPrefetchRing hring0;
                     hring0.head = 0U; hring0.count = 0U;
-                    uint64_t *l_act_blk = (uint64_t *)calloc((size_t)K, sizeof(uint64_t));
+                    uint64_t *l_act_blk = (p1_act_all && tid < n_threads) ? (p1_act_all + (size_t)tid * (size_t)K) : NULL;
                     uint64_t l_sw = 0ULL;
 
 #ifdef _OPENMP
@@ -7073,11 +8601,22 @@ EXPORT int64_t sieve_super_window_ex_c(
                         uint64_t p = tasks[t].base_p;
                         uint32_t p_mod30 = (uint32_t)(p % 30ULL);
 
+#if WAVE_HAS_R0_TAYLOR
+                        if (__builtin_expect(p >= p1_r0_quad_min && p < p1_r0_max && (p_cur + 12 <= p_end), 1)) {
+                            sieve_super_p1_r0_taylor_mod30(
+                                &p_cur, p_end, &p,
+                                win_bits, tl_ptr, &writer, &hring0, l_act_blk,
+                                b0_hi, b0_lo, W_super, blk_len, inv_bl, blk_lens,
+                                K, ram_blk, p1_r0_lin_min, p1_r0_max, &l_sw
+                            );
+                            p_mod30 = (uint32_t)(p % 30ULL);
+                        }
+#endif
 #if WAVE_X86_RUNTIME_DISPATCH
                         if (__builtin_expect(cpu_has_avx2() && p >= p_avx_min0 && p < p_avx_max0 && (p_cur + 12 <= p_end), 1)) {
                             sieve_super_p1_avx2_mod30(
                                 &p_cur, p_end, &p, &p_mod30, HG2_MOD30,
-                                win_bits, &tl_buf, &writer, &hring0, l_act_blk,
+                                win_bits, tl_ptr, &writer, &hring0, l_act_blk,
                                 b0_lo, b0_double, W_super, blk_len, inv_bl, blk_lens,
                                 K, ram_blk, p_avx_max0, &l_sw
                             );
@@ -7123,8 +8662,8 @@ EXPORT int64_t sieve_super_window_ex_c(
                                         super_divmod_bl(j, blk_len, inv_bl, &b_id, &off);
                                         if ((int)b_id < K && off < blk_lens[b_id]) {
                                             if (l_act_blk) l_act_blk[b_id]++;
-                                            if ((int)b_id == ram_blk) hit_ring_push(&hring0, win_bits, off, (uint8_t)(1U << r));
-                                            else if (tl_buf.buf) super_tl_push(&tl_buf, &writer, (int)b_id, off, (uint32_t)r, 0);
+                                            if ((int)b_id == ram_blk) { uint8_t _m = (uint8_t)(1U << r); if (!writer.crt_enabled || super_crt_survives(&writer, (int)b_id, off, _m)) hit_ring_push(&hring0, win_bits, off, _m); }
+                                            else if (tl_ptr && tl_ptr->buf) super_tl_push(tl_ptr, &writer, (int)b_id, off, (uint32_t)r, 0);
                                         }
                                     }
                                 }
@@ -7147,8 +8686,8 @@ EXPORT int64_t sieve_super_window_ex_c(
                                         super_divmod_bl(j, blk_len, inv_bl, &b_id, &off);
                                         if ((int)b_id < K && off < blk_lens[b_id]) {
                                             if (l_act_blk) l_act_blk[b_id]++;
-                                            if ((int)b_id == ram_blk) hit_ring_push(&hring0, win_bits, off, (uint8_t)(1U << r));
-                                            else if (tl_buf.buf) super_tl_push(&tl_buf, &writer, (int)b_id, off, (uint32_t)r, 0);
+                                            if ((int)b_id == ram_blk) { uint8_t _m = (uint8_t)(1U << r); if (!writer.crt_enabled || super_crt_survives(&writer, (int)b_id, off, _m)) hit_ring_push(&hring0, win_bits, off, _m); }
+                                            else if (tl_ptr && tl_ptr->buf) super_tl_push(tl_ptr, &writer, (int)b_id, off, (uint32_t)r, 0);
                                         }
                                     }
                                 }
@@ -7158,19 +8697,8 @@ EXPORT int64_t sieve_super_window_ex_c(
 
                     if (!is_cancel_req()) {
                         hit_ring_flush(&hring0, win_bits);
-                        super_tl_flush_all(&tl_buf, &writer, 0);
                     }
-                    super_tl_free(&tl_buf);
-#ifdef _OPENMP
-                    #pragma omp critical
-#endif
-                    {
-                        c_sw += l_sw;
-                        if (l_act_blk) {
-                            for (int b = 0; b < K; b++) super_act_by_blk[b] += l_act_blk[b];
-                        }
-                    }
-                    free(l_act_blk);
+                    c_sw += l_sw;
                 }
                 super_waves_total += c_sw;
             }
@@ -7215,6 +8743,22 @@ EXPORT int64_t sieve_super_window_ex_c(
             }
         }
         async_reader_join_and_destroy(&reader);
+        if (p1_tl_bufs) {
+            for (int ti = 0; ti < n_threads; ti++) {
+                if (!is_cancel_req()) {
+                    super_tl_flush_all(&p1_tl_bufs[ti], &writer, 0);
+                }
+                super_tl_free(&p1_tl_bufs[ti]);
+            }
+            free(p1_tl_bufs);
+        }
+        if (p1_act_all) {
+            for (int ti = 0; ti < n_threads; ti++) {
+                const uint64_t *src_a = p1_act_all + (size_t)ti * (size_t)K;
+                for (int b = 0; b < K; b++) super_act_by_blk[b] += src_a[b];
+            }
+            free(p1_act_all);
+        }
 #ifdef _OPENMP
         t_p1_l3_cpu = omp_get_wtime() - t_p1_l3_0;
 #endif
@@ -7259,7 +8803,6 @@ EXPORT int64_t sieve_super_window_ex_c(
 #ifdef _OPENMP
         t_p1_gpu_wait = omp_get_wtime() - t_gw0;
 #endif
-        super_tl_free(&sgpu.tl_buf);
         if (sgpu.rc == 0) {
             super_waves_total += sgpu.waves;
             for (int b = 0; b < K; b++) super_act_by_blk[b] += gpu_act_by_blk[b];
@@ -7281,14 +8824,14 @@ EXPORT int64_t sieve_super_window_ex_c(
         double wr_gb    = (double)writer.bytes_written / (1024.0 * 1024.0 * 1024.0);
         double b_per_h  = (writer.hits_written > 0ULL) ? ((double)writer.bytes_written / (double)writer.hits_written) : 0.0;
         if (sgpu_done_ok) {
-            printf("\n[Profile Super Pass1] L1+L2(blk%d): %.1fs | L3-CPU(split..%.2fT): %.1fs (wait.SSD:%.1fs) | L4-GPU(p>%.2fT): %.1fs (K1:%.1f K2:%.1f K3:%.1f | wait.GPU:%.1fs) | tmp.wr(2B): %.1f GiB (%.2f B/hit, disk:%.1fs cpu.stall:%.1fs gpu.stall:%.1fs ovf:%llu) | total: %.1fs\n",
+            printf("\n[Profile Super Pass1] L1+L2(blk%d): %.1fs | L3-CPU(split..%.2fT): %.1fs (wait.SSD:%.1fs) | L4-GPU(p>%.2fT): %.1fs (K1:%.1f K2:%.1f K3:%.1f | wait.GPU:%.1fs) | tmp.wr(CRT+Rice): %.1f GiB (%.2f B/hit, disk:%.1fs cpu.stall:%.1fs gpu.stall:%.1fs ovf:%llu) | total: %.1fs\n",
                    ram_blk + 1, t_p1_l12, (double)tail_min_p * 1e-12, t_p1_l3_cpu, t_p1_ssd_wait,
                    (double)tail_min_p * 1e-12, sgpu.elapsed_sec,
                    sgpu.k1_sec, sgpu.k2_sec, sgpu.k3_sec, t_p1_gpu_wait,
                    wr_gb, b_per_h, writer.disk_write_sec, writer.cpu_stall_sec, writer.gpu_stall_sec,
                    (unsigned long long)writer.overflow_allocs, t_pass1_elapsed);
         } else {
-            printf("\n[Profile Super Pass1] L1+L2(blk%d): %.1fs | L3-CPU(p>split): %.1fs (wait.SSD:%.1fs) | tmp.wr(2B): %.1f GiB (%.2f B/hit, disk:%.1fs cpu.stall:%.1fs ovf:%llu) | total: %.1fs\n",
+            printf("\n[Profile Super Pass1] L1+L2(blk%d): %.1fs | L3-CPU(p>split): %.1fs (wait.SSD:%.1fs) | tmp.wr(CRT+Rice): %.1f GiB (%.2f B/hit, disk:%.1fs cpu.stall:%.1fs ovf:%llu) | total: %.1fs\n",
                    ram_blk + 1, t_p1_l12, t_p1_l3_cpu, t_p1_ssd_wait, wr_gb, b_per_h,
                    writer.disk_write_sec, writer.cpu_stall_sec,
                    (unsigned long long)writer.overflow_allocs, t_pass1_elapsed);
@@ -7326,6 +8869,8 @@ EXPORT int64_t sieve_super_window_ex_c(
     /* ========================================================================
      * ПРОХОД 2: Поблочный прогон лёгких волн (p <= eff_split_p) || 2-поточный накат
      * ======================================================================== */
+    BlockCrtFilterL1 p2_crt;
+    block_crt_l1_alloc(&p2_crt);
     uint64_t final_waves_per_block = 0ULL;
     int blocks_done_this_call = 0;
 
@@ -7347,6 +8892,7 @@ EXPORT int64_t sieve_super_window_ex_c(
         uint64_t cb_hi = out_blk_b_start_hi[b];
         uint64_t cb_lo = out_blk_b_start_lo[b];
         uint64_t p_safe = compute_p_safe_mod30(cur_blk_b);
+        block_crt_l1_set_block(&p2_crt, cb_hi, cb_lo, sm_pool.max_p);
 
         uint64_t n_words = (bl + 7ULL) >> 3;
         if ((n_words << 3) > bl) memset(win_bits + bl, 0, (size_t)((n_words << 3) - bl));
@@ -7434,6 +8980,13 @@ EXPORT int64_t sieve_super_window_ex_c(
         if (p_avx_min <= min_sp) p_avx_min = min_sp + 1ULL;
         uint64_t p_avx_max = (p_safe < p2_cpu_limit) ? p_safe : p2_cpu_limit;
         if (p_avx_max > (1ULL << 50)) p_avx_max = (1ULL << 50);
+        uint64_t p2_r0_quad_min = UINT64_MAX, p2_r0_lin_min = UINT64_MAX, p2_r0_max = 0ULL;
+#if WAVE_HAS_R0_TAYLOR
+        compute_r0_taylor_bounds_cpu(
+            cb_hi, cb_lo, b_dbl, bl, min_sp, p_safe, p2_cpu_limit, 0,
+            &p2_r0_quad_min, &p2_r0_lin_min, &p2_r0_max
+        );
+#endif
 
         /* Отбрасываем тома, покрытые L1+L2 (<= min_sp) или переданные GPU (>= p2_cpu_limit) */
         int blk_p2_num = 0;
@@ -7601,11 +9154,21 @@ EXPORT int64_t sieve_super_window_ex_c(
                     HitPrefetchRing hring;
                     hring.head = 0U; hring.count = 0U;
 
+#if WAVE_HAS_R0_TAYLOR
+                    if (__builtin_expect(p >= p2_r0_quad_min && p < p2_r0_max && (p_cur + 12 <= p_end), 1)) {
+                        sieve_chunk_r0_taylor_mod30(
+                            &p_cur, p_end, &p,
+                            win_bits, &p2_crt, cb_hi, cb_lo, bl, p2_r0_lin_min, p2_r0_max,
+                            &hring, &l_w, &l_al, &l_sl
+                        );
+                        p_mod30 = (uint32_t)(p % 30ULL);
+                    }
+#endif
 #if WAVE_X86_RUNTIME_DISPATCH
                     if (__builtin_expect(cpu_has_avx2() && p >= p_avx_min && p < p_avx_max && (p_cur + 12 <= p_end), 1)) {
                         sieve_chunk_avx2_mod30(
                             &p_cur, p_end, &p, &p_mod30, HG2_MOD30,
-                            win_bits, cb_lo, b_dbl, bl, p_avx_max,
+                            win_bits, &p2_crt, cb_lo, b_dbl, bl, p_avx_max,
                             &hring, &l_w, &l_al, &l_sl
                         );
                     }
@@ -7624,7 +9187,7 @@ EXPORT int64_t sieve_super_window_ex_c(
                         if (__builtin_expect(p > p2_cpu_limit, 0)) break;
 
                         l_w++;
-                        uint64_t rem  = mod128_u64_hw(cb_hi, cb_lo, p);
+                        uint64_t rem  = mod128_u64_fast(cb_hi, cb_lo, b_dbl, p);
                         uint64_t u0   = (rem == 0ULL) ? 0ULL : (p - rem);
                         uint64_t c30  = (uint64_t)C30_LUT[p_mod30];
                         uint64_t ninv = ((c30 * p - 1ULL) >> 1) * 0xEEEEEEEEEEEEEEEFULL;
@@ -7652,25 +9215,25 @@ EXPORT int64_t sieve_super_window_ex_c(
                                 uint64_t h4 = (j4 < bl), h5 = (j5 < bl), h6 = (j6 < bl), h7 = (j7 < bl);
                                 uint64_t hits = h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7;
                                 l_al += hits; l_sl += 8ULL - hits;
-                                if (h0) hit_ring_push(&hring, win_bits, j0, 0x01U);
-                                if (h1) hit_ring_push(&hring, win_bits, j1, 0x02U);
-                                if (h2) hit_ring_push(&hring, win_bits, j2, 0x04U);
-                                if (h3) hit_ring_push(&hring, win_bits, j3, 0x08U);
-                                if (h4) hit_ring_push(&hring, win_bits, j4, 0x10U);
-                                if (h5) hit_ring_push(&hring, win_bits, j5, 0x20U);
-                                if (h6) hit_ring_push(&hring, win_bits, j6, 0x40U);
-                                if (h7) hit_ring_push(&hring, win_bits, j7, 0x80U);
+                                if (h0) hit_ring_push_crt(&hring, win_bits, &p2_crt, j0, 0x01U);
+                                if (h1) hit_ring_push_crt(&hring, win_bits, &p2_crt, j1, 0x02U);
+                                if (h2) hit_ring_push_crt(&hring, win_bits, &p2_crt, j2, 0x04U);
+                                if (h3) hit_ring_push_crt(&hring, win_bits, &p2_crt, j3, 0x08U);
+                                if (h4) hit_ring_push_crt(&hring, win_bits, &p2_crt, j4, 0x10U);
+                                if (h5) hit_ring_push_crt(&hring, win_bits, &p2_crt, j5, 0x20U);
+                                if (h6) hit_ring_push_crt(&hring, win_bits, &p2_crt, j6, 0x40U);
+                                if (h7) hit_ring_push_crt(&hring, win_bits, &p2_crt, j7, 0x80U);
                             }
                         } else if (p <= p_safe) {
                             l_sh++;
-                            for (uint64_t j = j0; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x01U);
-                            for (uint64_t j = j1; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x02U);
-                            for (uint64_t j = j2; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x04U);
-                            for (uint64_t j = j3; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x08U);
-                            for (uint64_t j = j4; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x10U);
-                            for (uint64_t j = j5; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x20U);
-                            for (uint64_t j = j6; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x40U);
-                            for (uint64_t j = j7; j < bl; j += p) hit_ring_push(&hring, win_bits, j, 0x80U);
+                            for (uint64_t j = j0; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x01U);
+                            for (uint64_t j = j1; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x02U);
+                            for (uint64_t j = j2; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x04U);
+                            for (uint64_t j = j3; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x08U);
+                            for (uint64_t j = j4; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x10U);
+                            for (uint64_t j = j5; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x20U);
+                            for (uint64_t j = j6; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x40U);
+                            for (uint64_t j = j7; j < bl; j += p) hit_ring_push_crt(&hring, win_bits, &p2_crt, j, 0x80U);
                         } else {
                             int is_short = (p <= bl);
                             if (is_short) l_sh++;
@@ -7935,6 +9498,7 @@ EXPORT int64_t sieve_super_window_ex_c(
         }
     }
 
+    block_crt_l1_free(&p2_crt);
     leave_c_work();
     /* При прерывании по Ctrl+C после завершения >= 1 блока (или в режиме resume) сохраняем оставшиеся корзины на диске! */
     int preserve_bins = (reader_err == WAVE_ERR_CANCELLED && (resume_mode || blocks_done_this_call > 0)) ? 1 : 0;
@@ -8080,6 +9644,13 @@ static uint64_t run_cpu_delta_bench_pass(
          0,  2,  4,  6,  8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28,
          0,  2,  4,  6,  8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 0
     };
+    uint64_t b_r0_quad_min = UINT64_MAX, b_r0_lin_min = UINT64_MAX, b_r0_max = 0ULL;
+#if WAVE_HAS_R0_TAYLOR
+    compute_r0_taylor_bounds_cpu(
+        cur_b_hi, cur_b_lo, b_double, bl, 5ULL, p_avx_max, p_avx_max, 0,
+        &b_r0_quad_min, &b_r0_lin_min, &b_r0_max
+    );
+#endif
     uint64_t total_w = 0ULL;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 1) reduction(+:total_w) num_threads(n_threads) if(n_threads > 1)
@@ -8094,11 +9665,21 @@ static uint64_t run_cpu_delta_bench_pass(
         HitPrefetchRing hring;
         hring.head = 0U; hring.count = 0U;
 
+#if WAVE_HAS_R0_TAYLOR
+        if (__builtin_expect(p >= b_r0_quad_min && p < b_r0_max && (p_cur + 12 <= p_end), 1)) {
+            sieve_chunk_r0_taylor_mod30(
+                &p_cur, p_end, &p,
+                win_bits, NULL, cur_b_hi, cur_b_lo, bl, b_r0_lin_min, b_r0_max,
+                &hring, &l_w, &l_act, &l_slp
+            );
+            p_mod30 = (uint32_t)(p % 30ULL);
+        }
+#endif
 #if WAVE_X86_RUNTIME_DISPATCH
         if (__builtin_expect(cpu_has_avx2() && p >= p_avx_min && p < p_avx_max && (p_cur + 12 <= p_end), 1)) {
             sieve_chunk_avx2_mod30(
                 &p_cur, p_end, &p, &p_mod30, HG2_MOD30,
-                win_bits, cur_b_lo, b_double, bl, p_avx_max,
+                win_bits, NULL, cur_b_lo, b_double, bl, p_avx_max,
                 &hring, &l_w, &l_act, &l_slp
             );
         }
@@ -8275,7 +9856,7 @@ EXPORT int benchmark_cpu_gpu_balance_c(
     if (dt_probe < 1e-4) dt_probe = 1e-4;
     int target_passes = (int)((1.0 / dt_probe) * 12.0);
     if (target_passes < 12)   target_passes = 12;
-    if (target_passes > 1500) target_passes = 1500;
+    if (target_passes > 4000) target_passes = 4000;
 
     uint64_t cpu_waves = 0ULL;
     double tc0 = get_wall_sec_bench();
