@@ -284,21 +284,44 @@ def load_or_create_config() -> dict:
     return cfg_out
 
 
-def choose_safe_super_blocks(desired_k: int, blk_len_b30: int) -> int:
-    """Ограничивает число блоков Супер-окна K, чтобы буферы записи не вызвали своп на ПК с малым ОЗУ."""
+def _estimate_super_bin_bytes_per_block(blk_len_b30: int) -> int:
+    """Оценивает размер временной корзины на 1 будущий блок (~14 ГиБ для блока 6.21 ГиБ)."""
+    scale = max(0.15, float(blk_len_b30) / 6_666_666_670.0)
+    return max(2 * 1024**3, int(14 * (1024**3) * scale))
+
+
+def choose_safe_super_blocks(desired_k: int, blk_len_b30: int, check_disk: bool = True) -> int:
+    """Ограничивает число блоков Супер-окна K по свободной ОЗУ и свободному месту на диске корзин."""
     if desired_k <= 1:
         return 1
+    safe_k = desired_k
     ram_info = get_system_ram_bytes()
-    if ram_info is None:
-        return desired_k
-    tot_b, avail_b = ram_info
-    # На каждый будущий блок SuperHitWriter + потоковые буферы тратят ~108 МиБ ОЗУ
-    overhead_base = blk_len_b30 + int(1.1 * 1024**3)
-    budget = max(0, int(tot_b * 0.82) - overhead_base)
-    budget_avail = max(0, int(avail_b * 0.85) - blk_len_b30 - int(0.6 * 1024**3))
-    eff_budget = max(budget, budget_avail) if tot_b >= 15 * 1024**3 else min(budget, max(budget_avail, int(tot_b * 0.25)))
-    max_k_ram = 1 + int(eff_budget // (112 * 1024 * 1024))
-    return max(1, min(desired_k, max_k_ram))
+    if ram_info is not None:
+        tot_b, avail_b = ram_info
+        # На каждый будущий блок SuperHitWriter + потоковые буферы тратят ~108 МиБ ОЗУ
+        overhead_base = blk_len_b30 + int(1.1 * 1024**3)
+        budget = max(0, int(tot_b * 0.82) - overhead_base)
+        budget_avail = max(0, int(avail_b * 0.85) - blk_len_b30 - int(0.6 * 1024**3))
+        eff_budget = max(budget, budget_avail) if tot_b >= 15 * 1024**3 else min(budget, max(budget_avail, int(tot_b * 0.25)))
+        max_k_ram = 1 + int(eff_budget // (112 * 1024 * 1024))
+        safe_k = min(safe_k, max_k_ram)
+
+    if check_disk and SUPER_WINDOW_DIR:
+        try:
+            probe_dir = SUPER_WINDOW_DIR
+            if not os.path.isdir(probe_dir):
+                probe_dir = os.path.dirname(probe_dir) or "."
+            if os.path.isdir(probe_dir):
+                free_b = shutil.disk_usage(probe_dir).free
+                per_blk = _estimate_super_bin_bytes_per_block(blk_len_b30)
+                reserve_b = 8 * 1024**3
+                avail_disk = max(0, free_b - reserve_b)
+                max_k_disk = 1 + int(avail_disk // per_blk)
+                safe_k = min(safe_k, max_k_disk)
+        except OSError:
+            pass
+
+    return max(1, safe_k)
 
 
 def get_hw_profile_filepath() -> str:
@@ -1147,6 +1170,65 @@ def clear_super_resume(delete_bins: bool = False) -> None:
             pass
 
 
+def cleanup_orphaned_super_bins(temp_dir: str | None = None, quiet: bool = False) -> tuple[int, int]:
+    """
+    Удаляет осиротевшие временные корзины sw_blk_XX_<tag>.bin в папке Супер-окна,
+    которые не принадлежат текущему активному super_resume.json (например, после аварийного
+    закрытия программы или старых версий FindNthPrime без сохранения super_resume.json).
+    Возвращает (deleted_count, freed_bytes).
+    """
+    import re
+
+    target_dir = temp_dir or SUPER_WINDOW_DIR
+    if not target_dir or not os.path.isdir(target_dir):
+        return 0, 0
+
+    protected_names: set[str] = set()
+    st = load_super_resume()
+    if st is not None:
+        st_dir = str(st.get("temp_dir", ""))
+        if st_dir and os.path.normcase(os.path.abspath(st_dir)) == os.path.normcase(os.path.abspath(target_dir)):
+            run_tag = int(st.get("run_tag", 0))
+            num_blocks = int(st.get("num_blocks", 0))
+            done_set = set(int(x) for x in st.get("done_blocks", []))
+            for b in range(num_blocks):
+                if b not in done_set:
+                    protected_names.add(f"sw_blk_{b:02d}_{run_tag}.bin")
+
+    pat = re.compile(r"^sw_blk_\d+_\d+\.bin$", re.IGNORECASE)
+    deleted = 0
+    freed = 0
+    try:
+        entries = list(os.scandir(target_dir))
+    except OSError:
+        return 0, 0
+
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        if not pat.match(entry.name):
+            continue
+        if entry.name in protected_names:
+            continue
+        try:
+            sz = entry.stat().st_size
+        except OSError:
+            sz = 0
+        try:
+            os.remove(entry.path)
+            deleted += 1
+            freed += sz
+        except OSError:
+            pass
+
+    if deleted > 0 and not quiet:
+        print(
+            f"  [Очистка корзин] Удалено {deleted} осиротевших файлов sw_blk_*.bin "
+            f"({fmt_bytes(freed)}) в {target_dir}."
+        )
+    return deleted, freed
+
+
 def load_pi_map_from_log() -> dict[int, int]:
     """Собирает карту известных пар X -> pi(X) из KNOWN_PI, обоих курсоров и prime_intervals_log.txt (вперёд и назад)."""
     import re
@@ -1410,14 +1492,15 @@ def format_shard_display_list(shard_paths: list[str], script_dir: str) -> list[s
     return out
 
 
-def prepare_super_window_dir(max_future_blocks: int) -> str | None:
-    """Проверяет и подготавливает папку временных корзин для Супер-окна."""
+def prepare_super_window_dir(max_future_blocks: int, blk_len_b30: int = 6_666_666_670) -> str | None:
+    """Проверяет, очищает осиротевшие корзины и подготавливает папку временных корзин для Супер-окна."""
     if not SUPER_WINDOW_DIR or max_future_blocks <= 0:
         return None
     try:
         os.makedirs(SUPER_WINDOW_DIR, exist_ok=True)
+        cleanup_orphaned_super_bins(SUPER_WINDOW_DIR, quiet=False)
         free_b = shutil.disk_usage(SUPER_WINDOW_DIR).free
-        need_b = max_future_blocks * 14 * 1024**3  # ~12.5 ГиБ (~13.4 ГБ) на будущий блок при 2-байтовом сжатии
+        need_b = max_future_blocks * _estimate_super_bin_bytes_per_block(blk_len_b30)
         if free_b < need_b:
             print(
                 f"  [Предупреждение Супер-окна] В {SUPER_WINDOW_DIR} свободно {fmt_bytes(free_b)}, "
@@ -1444,6 +1527,7 @@ def run_super_window_c(
     mode_label: str = "Супер-окно",
     enable_resume_save: bool = True,
     update_cursor: bool = True,
+    extra_resume_meta: dict | None = None,
 ) -> list[tuple[int, int, dict]] | None:
     """
     Выполняет просчёт многоблочного отрезка (x_start ; x_end] в режиме «Супер-окна» v5.3:
@@ -1474,6 +1558,8 @@ def run_super_window_c(
         saved_pass1_sec = float(resume_state.get("pass1_sec", 0.0))
         cur_pi_state = None if resume_state.get("cur_pi") is None else int(resume_state["cur_pi"])
         mode_label = str(resume_state.get("mode_label", mode_label))
+        if extra_resume_meta is None and isinstance(resume_state.get("extra_meta"), dict):
+            extra_resume_meta = resume_state.get("extra_meta")
         eff_start = max(x_start + 1, 7)
         b_start = eff_start // 30
         b_end = x_end // 30
@@ -1503,7 +1589,7 @@ def run_super_window_c(
         if num_blocks < 2 or max_base_p <= split_p:
             return None
 
-        temp_dir = prepare_super_window_dir(num_blocks - 1)
+        temp_dir = prepare_super_window_dir(num_blocks - 1, blk_len)
         if temp_dir is None:
             return None
 
@@ -1713,6 +1799,7 @@ def run_super_window_c(
                         "cur_pi": None if next_pi is None else str(next_pi),
                         "last_x": str(pi_mark_x),
                         "mode_label": mode_label,
+                        **({"extra_meta": extra_resume_meta} if extra_resume_meta else {}),
                     })
                 else:
                     clear_super_resume(delete_bins=False)
@@ -1776,11 +1863,19 @@ def run_super_window_c(
     if rc == WAVE_ERR_CANCELLED:
         if enable_resume_save and len(done_blocks) > 0 and len(done_blocks) < num_blocks:
             rem_cnt = num_blocks - len(done_blocks)
+            caller_hint = "FindNthPrime.py" if (extra_resume_meta and extra_resume_meta.get("caller") == "FindNthPrime") else "WindowPrime6.py"
             raise CalculationCancelled(
                 f"Пауза Супер-окна: сохранено {len(done_blocks)}/{num_blocks} блоков в {LOG_TXT_FILE}. "
                 f"Оставшиеся {rem_cnt} корзин оставлены в {temp_dir} ({SUPER_RESUME_FILE}) — "
-                f"после перезапуска ПК просто запустите WindowPrime6.py."
+                f"при следующем запуске {caller_hint} продолжит без повторного Прохода 1."
             )
+        for b_del in range(num_blocks):
+            p_del = super_bin_path(temp_dir, b_del, run_tag)
+            if os.path.exists(p_del):
+                try:
+                    os.remove(p_del)
+                except OSError:
+                    pass
         raise CalculationCancelled("Расчёт Супер-окна прерван пользователем (Ctrl+C). Временные файлы удалены.")
     if rc != 0:
         raise RuntimeError(f"Ошибка в режиме Супер-окна C DLL (код {rc}).")
@@ -2333,6 +2428,7 @@ def _run_interactive_main():
     force_recal = any(arg in ("--recalibrate", "-r") for arg in sys.argv[1:])
     load_or_calibrate_hw_profile(lib, n_threads, gpu_info_str, force_recalibrate=force_recal)
 
+    cleanup_orphaned_super_bins()
     pending_resume = load_super_resume()
     if pending_resume is not None:
         rem_ids, missing_bins, bins_bytes = inspect_super_resume_bins(pending_resume)
@@ -2375,11 +2471,13 @@ def _run_interactive_main():
                     lf.flush()
                 resumed_stats.append((step_num, bx0, bx1, bres["found"], amort_sec, (bx1 - bx0) / amort_sec))
 
+            is_fnp_res = isinstance(pending_resume.get("extra_meta"), dict) and pending_resume["extra_meta"].get("caller") == "FindNthPrime"
             run_super_window_c(
                 lib, 0, 0, None, n_threads,
                 on_block_done=_on_resumed_blk,
                 resume_state=pending_resume,
                 enable_resume_save=True,
+                update_cursor=not is_fnp_res,
             )
             dt_res = time.perf_counter() - t_res0
             tot_p = sum(it[2] - it[1] for it in resumed_stats)

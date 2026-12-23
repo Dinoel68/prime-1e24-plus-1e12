@@ -334,7 +334,7 @@ def append_to_log(text: str) -> None:
         log_f.flush()
 
 
-def run_wave_bridge_v55(lib, x_base: int, x_bridge: int, pi_base: int, n_threads: int) -> tuple[int, int]:
+def run_wave_bridge_v55(lib, x_base: int, x_bridge: int, pi_base: int, n_threads: int, target_n: int | None = None) -> tuple[int, int]:
     """
     Выполняет Этап 1 (волновой проход (x_base ; x_bridge]) с поддержкой Супер-окна v5.5,
     авто-ОЗУ, автобаланса CPU/GPU из hw_profile.json и поблочным сохранением в prime_intervals_log.txt.
@@ -352,6 +352,7 @@ def run_wave_bridge_v55(lib, x_base: int, x_bridge: int, pi_base: int, n_threads
         tot_blks_all = (tot_b_all + blk_len_est - 1) // blk_len_est
 
         if tot_blks_all >= 2:
+            wp.cleanup_orphaned_super_bins()
             eff_sw_k = wp.choose_safe_super_blocks(wp.SUPER_WINDOW_BLOCKS, blk_len_est)
             if eff_sw_k >= 2:
                 use_live = hasattr(lib, "sieve_super_window_ex_c")
@@ -383,14 +384,18 @@ def run_wave_bridge_v55(lib, x_base: int, x_bridge: int, pi_base: int, n_threads
                         print("\n" + rep)
                         append_to_log(rep)
 
+                    resume_meta = {"caller": "FindNthPrime", "direction": "forward"}
+                    if target_n is not None:
+                        resume_meta["target_n"] = str(target_n)
                     chunk_list = wp.run_super_window_c(
                         lib, sub_x, sub_end, sub_pi, n_threads,
                         custom_block=blk_len_est,
                         reverse_order=False,
                         on_block_done=_on_bridge_blk if use_live else None,
                         mode_label=ser_lbl,
-                        enable_resume_save=False,
+                        enable_resume_save=True,
                         update_cursor=False,
+                        extra_resume_meta=resume_meta,
                     )
                     if chunk_list is None:
                         break
@@ -448,7 +453,7 @@ def run_wave_bridge_v55(lib, x_base: int, x_bridge: int, pi_base: int, n_threads
     return x_bridge, pi_bridge
 
 
-def run_wave_bridge_backward_v55(lib, x_bridge: int, x_right: int, pi_right: int, n_threads: int) -> tuple[int, int]:
+def run_wave_bridge_backward_v55(lib, x_bridge: int, x_right: int, pi_right: int, n_threads: int, target_n: int | None = None) -> tuple[int, int]:
     """
     Выполняет Этап 1 (обратный волновой проход (x_bridge ; x_right] справа налево)
     с поддержкой Супер-окна v5.5 (reverse_order=True), авто-ОЗУ, автобаланса CPU/GPU
@@ -467,6 +472,7 @@ def run_wave_bridge_backward_v55(lib, x_bridge: int, x_right: int, pi_right: int
         tot_blks_all = (tot_b_all + blk_len_est - 1) // blk_len_est
 
         if tot_blks_all >= 2:
+            wp.cleanup_orphaned_super_bins()
             eff_sw_k = wp.choose_safe_super_blocks(wp.SUPER_WINDOW_BLOCKS, blk_len_est)
             if eff_sw_k >= 2:
                 use_live = hasattr(lib, "sieve_super_window_ex_c")
@@ -499,6 +505,9 @@ def run_wave_bridge_backward_v55(lib, x_bridge: int, x_right: int, pi_right: int
                         print("\n" + rep)
                         append_to_log(rep)
 
+                    resume_meta = {"caller": "FindNthPrime", "direction": "backward"}
+                    if target_n is not None:
+                        resume_meta["target_n"] = str(target_n)
                     chunk_list = wp.run_super_window_c(
                         lib, sub_lo, sub_hi, None, n_threads,
                         custom_block=blk_len_est,
@@ -506,8 +515,9 @@ def run_wave_bridge_backward_v55(lib, x_bridge: int, x_right: int, pi_right: int
                         pi_right=sub_pi,
                         on_block_done=_on_bridge_bwd_blk if use_live else None,
                         mode_label=ser_lbl,
-                        enable_resume_save=False,
+                        enable_resume_save=True,
                         update_cursor=False,
+                        extra_resume_meta=resume_meta,
                     )
                     if chunk_list is None:
                         break
@@ -571,6 +581,8 @@ def main():
     except (KeyboardInterrupt, wp.CalculationCancelled) as exc:
         msg = str(exc).strip() or "Поиск прерван пользователем (Ctrl+C)."
         print(f"\n[Остановлено] {msg}")
+        if wp.load_super_resume() is not None:
+            print(f"Точка паузы Супер-окна сохранена в {wp.SUPER_RESUME_FILE} — при повторном запуске FindNthPrime.py продолжит без повторного Прохода 1.")
         print(f"Ранее сохранённые промежуточные блоки моста в {wp.LOG_TXT_FILE} не повреждены.")
 
 
@@ -622,8 +634,77 @@ def _run_interactive_main():
     force_recal = any(arg in ("--recalibrate", "-r") for arg in sys.argv[1:])
     wp.load_or_calibrate_hw_profile(lib, n_threads, gpu_info_str, force_recalibrate=force_recal)
 
-    raw_n = input("Введите порядковый номер простого числа N (например, 10^24 + 10^12): ").strip()
-    target_n = wp.parse_number(raw_n)
+    wp.cleanup_orphaned_super_bins()
+    resumed_target_n: int | None = None
+    pending_resume = wp.load_super_resume()
+    if pending_resume is not None:
+        rem_ids, missing_bins, bins_bytes = wp.inspect_super_resume_bins(pending_resume)
+        tot_k = int(pending_resume["num_blocks"])
+        done_k = tot_k - len(rem_ids)
+        dir_str = "НАЗАД" if pending_resume.get("reverse_order") else "ВПЕРЁД"
+        extra_meta = pending_resume.get("extra_meta") if isinstance(pending_resume.get("extra_meta"), dict) else {}
+        saved_tn = int(extra_meta["target_n"]) if extra_meta.get("target_n") else None
+        print("\n================ ОБНАРУЖЕНО НЕЗАВЕРШЁННОЕ СУПЕР-ОКНО ================")
+        print(f"Сохранено        : {pending_resume.get('saved_at', '?')} | Направление: {dir_str}")
+        if saved_tn is not None:
+            print(f"Целевой номер N  : {wp.fmt(saved_tn)}")
+        print(f"Полный отрезок   : ({wp.fmt(int(pending_resume['x_start']))} ; {wp.fmt(int(pending_resume['x_end']))}]")
+        print(f"Готово блоков    : {done_k} из {tot_k} (осталось добрать: {len(rem_ids)})")
+        if pending_resume.get("last_x") is not None and pending_resume.get("cur_pi") is not None:
+            print(f"Последняя точка  : X = {wp.fmt(int(pending_resume['last_x']))} | pi(X) = {wp.fmt(int(pending_resume['cur_pi']))}")
+        print(f"Корзины на диске : {pending_resume['temp_dir']} ({wp.fmt_bytes(bins_bytes)})")
+        if missing_bins:
+            print(f"[Внимание] Отсутствуют файлы корзин ({len(missing_bins)} шт.): {missing_bins[0]}")
+        print("=====================================================================")
+        if not missing_bins:
+            print("  1 — Продолжить прерванное Супер-окно (без повторного Прохода 1)")
+            print("  2 — Удалить сохранённые корзины и начать новый поиск")
+            print("  3 — Выйти без изменений")
+            rc_choice = input("Ваш выбор [1/2/3, Enter = 1]: ").strip()
+        else:
+            print("  2 — Очистить битое состояние паузы и начать новый поиск")
+            print("  3 — Выйти без изменений")
+            rc_choice = input("Ваш выбор [2/3, Enter = 3]: ").strip() or "3"
+
+        if rc_choice in ("", "1") and not missing_bins:
+            t_res0 = time.perf_counter()
+            base_lbl = str(pending_resume.get("mode_label", f"Мост FindNthPrime ({n_threads} потоков)"))
+            is_bwd_r = bool(pending_resume.get("reverse_order", False))
+            resumed_cnt = 0
+
+            def _on_resumed_bridge_blk(step_num, tot_blks, bx0, bx1, bres, amort_sec):
+                nonlocal resumed_cnt
+                resumed_cnt += 1
+                dir_tag = ", назад [возобн.]" if is_bwd_r else " [возобн.]"
+                rep = wp.format_report(f"{base_lbl} [бл.{step_num}/{tot_blks}{dir_tag}]", bx0, bx1, bx1 - bx0, bres, amort_sec)
+                print("\n" + rep)
+                append_to_log(rep)
+
+            wp.run_super_window_c(
+                lib, 0, 0, None, n_threads,
+                on_block_done=_on_resumed_bridge_blk,
+                resume_state=pending_resume,
+                enable_resume_save=True,
+                update_cursor=False,
+            )
+            dt_res = time.perf_counter() - t_res0
+            print(f"\n[Возобновлённое Супер-окно завершено] Добрано {resumed_cnt} бл. за {dt_res:.1f} с.")
+            if saved_tn is not None:
+                print(f"Продолжаем поиск p_N для N = {wp.fmt(saved_tn)} с обновлённой опорной точки...")
+                resumed_target_n = saved_tn
+        elif rc_choice == "2":
+            wp.clear_super_resume(delete_bins=True)
+            wp.cleanup_orphaned_super_bins()
+            print("Состояние паузы и временные корзины удалены.\n")
+        else:
+            print("Выход без изменений.")
+            return
+
+    if resumed_target_n is not None:
+        target_n = resumed_target_n
+    else:
+        raw_n = input("Введите порядковый номер простого числа N (например, 10^24 + 10^12): ").strip()
+        target_n = wp.parse_number(raw_n)
     if target_n < 1:
         print("Номер N должен быть >= 1.")
         return
@@ -684,7 +765,7 @@ def _run_interactive_main():
         else:
             margin = max(200_000, int(6.0 * math.sqrt(max(1, delta_n)) * math.log(max(16, x_est))))
             x_bridge = min(x_right, x_est + margin)
-            x_bridge, pi_bridge = run_wave_bridge_backward_v55(lib, x_bridge, x_right, pi_right, n_threads)
+            x_bridge, pi_bridge = run_wave_bridge_backward_v55(lib, x_bridge, x_right, pi_right, n_threads, target_n=target_n)
 
         saved_anchor_x = x_bridge
         saved_anchor_pi = pi_bridge
@@ -711,7 +792,7 @@ def _run_interactive_main():
         else:
             margin = max(200_000, int(6.0 * math.sqrt(max(1, delta_n)) * math.log(max(16, x_est))))
             x_bridge = max(x_base, x_est - margin)
-            x_bridge, pi_bridge = run_wave_bridge_v55(lib, x_base, x_bridge, pi_base, n_threads)
+            x_bridge, pi_bridge = run_wave_bridge_v55(lib, x_base, x_bridge, pi_base, n_threads, target_n=target_n)
 
         saved_anchor_x = x_bridge
         saved_anchor_pi = pi_bridge
