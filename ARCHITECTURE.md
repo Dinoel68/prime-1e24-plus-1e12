@@ -57,13 +57,17 @@ Only for the 0.6%–6.2% of waves where `any_hit == 1`:
 * **Super-Window Pass 1:** `super_divmod_bl` converts $j < W_{\text{super}}$ into `(b_id, off)` without division. Hits in Block 0 go straight to `win_bits`, while hits for blocks `1..K-1` are buffered in `SuperThreadLocalBuf`, compressed into the 2-byte `SW04` format (512 sub-stripes of 64 KiB per 32 MiB macro-stripe), and written asynchronously to disk. In Pass 2, blocks `1..K-1` skip all heavy waves $p > 10^{12}$.
 * **Root Boundary Guard ($p > p_{\text{safe}}$, near $\sqrt{X_2}$):** For the final $\approx 32$ primes where $p^2$ may fall inside the window, a dedicated guard verifies $30(B_{\text{cur}} + j) + R_r \ge p^2$ so the prime $p$ itself is never cleared.
 
-### Pruning Efficiency at the $10^{27}$ Scale ($L = 2 \cdot 10^{11}$, $bl = 6.67 \cdot 10^9$)
+### Performance Benchmark Evolution (v5.1 → v5.6.4, 20-Block Super-Window at $6.065 \times 10^{26}$)
 
-| Mode | Check Width $W$ (30-blocks) | Rays Checked in Pass 1 ($p > 10^{12}$) | Dormant Ray Share | Waves with All 8 Rays Dormant (`any_hit == 0`) | RAM / Disk Touches per Dormant Wave |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Single block ($L = 2 \cdot 10^{11}$) | $6.67 \cdot 10^9$ | $8.12 \times 10^{12}$ | 99.92% | 99.4% | 0 |
-| Super-Window $K = 5$ ($L = 10^{12}$) | $33.33 \cdot 10^9$ | $8.12 \cdot 10^{12}$ (for 5 blocks) | 99.61% | 96.9% | 0 |
-| Super-Window $K = 10$ ($L = 2 \cdot 10^{12}$) | $66.67 \cdot 10^9$ | $8.12 \cdot 10^{12}$ (for 10 blocks) | 99.23% | 93.8% | 0 |
+With the **v5.6.4** upgrades (`R0 < L` piecewise Taylor filtering on CPU/GPU, `RA16` lock-free L2 atomics, `SW06` Golomb-Rice bucket compression with `CRT 7..67`, and the 29.7 KiB L1d-resident `BlockCrtFilterL1`), engine throughput increased significantly:
+
+| Metric | v5.1 / v5.5 Baseline | v5.6.4 (Current) | Gain |
+| :--- | :---: | :---: | :---: |
+| **CPU / GPU Calibration** | `0.59B waves/s` / `51.05 s/T` | **`2.77–2.95B waves/s`** / **`26.8 s/T`** | **4.7–5.0×** CPU / **1.9×** GPU |
+| **Super-Window Pass 1 (20 blocks)** | ~2,025 s (`101 s/blk`) | **~840–935 s** (`42–47 s/blk`) | **~2.2× faster** |
+| **Temp Bucket Footprint (20 blocks)** | ~220 GiB (`SW04`, 2.13 B/hit) | **85.2 GiB** (`SW06`, **1.69 B/hit**) | **−61% disk I/O** |
+| **Super-Window Pass 2 (blocks 2..20)** | ~185 s/blk | **~125–130 s/blk** | **~1.45× faster** |
+| **Sustained Throughput** | ~0.70B – 0.81B integers/s | **~1.15B – 1.25B integers/s** (RAM: **1.58B/s**) | **~1.7× faster** |
 
 ---
 
