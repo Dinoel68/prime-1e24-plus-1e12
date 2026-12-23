@@ -29,8 +29,9 @@ This repository contains the source code, architecture overview, and verificatio
    Precomputed prime divisors up to √X ≈ 7.636 × 10<sup>12</sup> are partitioned into range-based binary shards (`1e18` through `1e26`) stored across NVMe/SSD and high-capacity HDD storage.
 3. **Dormant Ray Pruning ("Sleeping Waves" Filtering):**
    Using `.idx` metadata, inactive prime rays ("dormant waves") that do not hit the current segment of length L = 2 × 10<sup>11</sup> are skipped prior to sieving. On a typical window, over **99.3%** of the 2.134 × 10<sup>12</sup> stored waves are pruned, leaving only ~1.445 × 10<sup>10</sup> active rays.
-4. **Hybrid C/OpenMP + GPU OpenCL Engine:**
-   Workload is dynamically auto-balanced between CPU threads (11 OpenMP worker threads) and GPU (OpenCL). After iterative algorithmic improvements between Nov 16 and Nov 27, sustained throughput reached **720M – 810M integers/sec** at the 5.83 × 10<sup>25</sup> scale.
+4. **Hybrid C/OpenMP + GPU OpenCL Engine (v5.6.4):**
+   Workload is dynamically auto-balanced between CPU threads (11–12 OpenMP worker threads) and GPU (OpenCL) using `R0 < L` piecewise Taylor evaluation, an L1d-resident `CRT 7..29` filter (29.7 KiB), and Golomb-Rice compressed Super-Window buckets (`SW06`). While the initial Nov 2026 run at $5.83 \times 10^{25}$ ran at **720M – 810M integers/sec**, the latest **v5.6.4** engine achieves **1.15B – 1.25B integers/sec** sustained (**1.58B integers/sec** on RAM-resident blocks) even at the $6.065 \times 10^{26}$ scale.
+ 810M integers/sec** at the 5.83 × 10<sup>25</sup> scale.
 5. **Bidirectional Sieving & $N$-th Prime Search:**
    Supports both forward and backward interval traversal (`backward_range_cursor.txt`) as well as left- or right-anchored $N$-th prime search (`FindNthPrime.py`) using a 5-point Gauss-Legendre solver.
 
